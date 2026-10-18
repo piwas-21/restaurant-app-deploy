@@ -414,7 +414,9 @@ plane later calls the same scripts (ADR-003 — no parallel mechanism).
    means — set it only when a reseller partner hosts the client under his own
    domain, and read the registry header's three caveats first (no wildcard; the
    host must be exactly `{slug}.{base_domain}`; it contradicts `domain_mode: byo`
-   and provisioning refuses the pair).
+   and provisioning refuses the pair). For an exact custom hostname whose first label
+   differs from the existing tenant key, use `domain_mode: byo` without `base_domain`.
+   This also covers partner-provided hostnames; keep the internal tenant key stable.
 
    **`template`** (optional, frontend ADR-006 / S15 T2): the tenant's UI
    template — `classic` (the current RUMI look) or `craft`; absent = `classic`.
@@ -513,6 +515,33 @@ plane later calls the same scripts (ADR-003 — no parallel mechanism).
    should return the registry name/city/admin_email (not RUMI values), the
    page `<title>` and footer © should show the tenant name, and a decoded
    access token should carry `tenant: <slug>` (backend #117).
+
+### Changing an existing tenant's domain
+
+Keep the registry key, database/role, compose project, frontend tag and printer credentials.
+Use `domain_mode: byo` without `base_domain` when the new custom hostname differs from
+`{slug}.{base_domain}`. Put all previous hostnames in `domain_aliases`; redirects use **308**
+so printer POST requests retain their method and body.
+
+Before cutover, confirm the new hostname's authoritative DNS points to the existing box
+and retain each old DNS record. Take a database backup, snapshot the tenant config and
+generated Caddy block, and record the running image IDs and printer identity/configuration.
+Rebuild only this tenant's frontend from the released frontend SHA, using the new hostname
+and the existing tenant's locale, discovery, branding and template inputs.
+
+Re-provisioning preserves `app-secrets.json`, so its domain values require a separate narrow
+edit: `EmailSettings.FrontendBaseUrl`, `EmailSettings.BackendBaseUrl`,
+`CorsSettings.AllowedOrigins`, and `LocalStorage.BaseUrl` (`https://<new-host>/uploads`).
+Preserve all other values, ownership and permissions. Align the operator record
+`TENANT_DOMAIN` in the tenant `.env`, then re-provision with the released registry/scripts
+under the shared deploy lock. Confirm the container's effective settings; environment
+overrides can take precedence over `app-secrets.json`.
+
+Verify trusted HTTPS, localized home/menu, API health, frontend version, canonical URLs,
+images and printer configuration. Check every old hostname redirects directly to the new
+hostname with **308**, including paths and query strings, and compare safe printer POST
+validation through the aliases with the canonical endpoint. Keep the snapshots and old
+image available for rollback; do not restore a database over orders taken during cutover.
 
 ### Tenant database isolation (`harden-tenant-db-access.sh`)
 
