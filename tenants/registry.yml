@@ -482,8 +482,8 @@ tenants:
     # Partner DNS: A mcfood -> 159.195.34.105; retain the existing mcdoner A record.
     domain: mcfood.solutioneva.com
     domain_mode: byo
-    # Preserve old QR codes, links and printer API URLs with method-preserving 308s.
-    domain_aliases: [mcdoner.solutioneva.com, mcdoner.sofrapiwas.com]
+    # Redirect www and preserve old QR codes, links and printer API URLs with 308s.
+    domain_aliases: [www.mcfood.solutioneva.com, mcdoner.solutioneva.com, mcdoner.sofrapiwas.com]
     db: tenant_mcdoner
     db_role: tenant_mcdoner
     compose_project: tenant-mcdoner
