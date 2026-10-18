@@ -13,7 +13,7 @@
 #   box:      prod (159.195.137.101) | staging (159.195.34.105) — must match BOX_ROLE in the box .env
 #   domain_mode: subdomain ({slug}.{base_domain}, ours by default via the *.sofrapiwas.com
 #                wildcard A record, added 2026-07-06)
-#                | byo (tenant-owned domain, explicit DNS + Caddy block)  [ADR-002]
+#                | byo (explicit custom hostname, tenant- or partner-provided DNS + Caddy block) [ADR-002]
 #                Absent = inferred from the domain. provision-tenant.sh cross-checks the two:
 #                `subdomain` must be exactly {slug}.{base_domain}, `byo` must NOT be under
 #                sofrapiwas.com — a mislabelled entry sends you chasing the wrong DNS record
@@ -51,7 +51,7 @@
 #                Changing a LIVE tenant's domain is not a registry edit: NEXT_PUBLIC_* are
 #                baked per domain, so it is a frontend image rebuild plus a re-provision.
 #   domain_aliases: optional list of extra hostnames — typically the `www.` of a BYO apex.
-#                They get their own Caddy block that 301s to `domain`, never a second proxy:
+#                They get their own Caddy block that 308s to `domain`, never a second proxy:
 #                the frontend bundle bakes NEXT_PUBLIC_* for ONE origin, so serving the app
 #                on a second hostname means cross-origin API calls. Each alias needs its own
 #                A record too.
@@ -476,18 +476,14 @@ tenants:
     # ADR-012's scope), so a prod tenant would be hand-run and would be the first
     # script-managed tenant sharing a box with RUMI.
     box: staging
-    # On the PARTNER's zone since 2026-09-08, at his request — the same move obresse
-    # made on 2026-08-21 (§D1). solutioneva.com is a verified PartnerDomain in the
-    # control plane (verified 2026-09-06) and has NO wildcard, so this tenant lives or
-    # dies by ONE A record -> the staging box, published by the partner
-    # (contrast our own *.sofrapiwas.com).
-    domain: mcdoner.solutioneva.com
-    domain_mode: subdomain
-    base_domain: solutioneva.com
-    # The old home, kept as a 301 alias rather than dropped: any QR code or link handed
-    # out since 2026-09-03 keeps working. Rides our wildcard, so it needs no record
-    # of its own.
-    domain_aliases: [mcdoner.sofrapiwas.com]
+    # Exact custom hostname on the partner's Hostinger-managed zone. `byo` permits
+    # the public name to differ from the stable mcdoner tenant key; subdomain mode
+    # would require mcdoner.solutioneva.com. Keep DB/project/image/printer identities.
+    # Partner DNS: A mcfood -> 159.195.34.105; retain the existing mcdoner A record.
+    domain: mcfood.solutioneva.com
+    domain_mode: byo
+    # Preserve old QR codes, links and printer API URLs with method-preserving 308s.
+    domain_aliases: [mcdoner.solutioneva.com, mcdoner.sofrapiwas.com]
     db: tenant_mcdoner
     db_role: tenant_mcdoner
     compose_project: tenant-mcdoner
