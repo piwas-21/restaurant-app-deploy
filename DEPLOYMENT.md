@@ -523,6 +523,10 @@ Use `domain_mode: byo` without `base_domain` when the new custom hostname differ
 `{slug}.{base_domain}`. Put all previous hostnames in `domain_aliases`; redirects use **308**
 so printer POST requests retain their method and body.
 
+`www` is a separate DNS hostname and must also be an explicit alias. For example,
+`www.mcfood.solutioneva.com` needs a `www.mcfood` record in the `solutioneva.com` zone
+(a CNAME to `mcfood.solutioneva.com` works), plus an entry in `domain_aliases`.
+
 Before cutover, confirm the new hostname's authoritative DNS points to the existing box
 and retain each old DNS record. Take a database backup, snapshot the tenant config and
 generated Caddy block, and record the running image IDs and printer identity/configuration.
