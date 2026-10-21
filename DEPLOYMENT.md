@@ -21,7 +21,9 @@ push to main ─► sync-to-box.yml (prod) + sync-to-staging.yml (staging) ─�
 
 - **Two app repos, one box.** `restaurant-app-backend` and `restaurant-app-frontend`
   each build their own image and each have their own `deploy.yml`. A deploy from
-  one repo only re-points **that repo's** service.
+  one repo overrides only **that repo's image tag**. `deploy.sh` then runs Compose
+  `pull` and `up -d` for the **whole legacy stack**; any service whose pinned image
+  or configuration changed can also be recreated. Verify both app revisions.
 - **This repo is the source of truth for infra files** (compose, Caddyfile,
   `deploy.sh`, scripts). `sync-to-box.yml` rsyncs them to the box on every push;
   the box is a plain directory, not a git checkout.
@@ -1318,15 +1320,17 @@ Identical to the automatic path; use it to re-run a deploy without a new merge.
 
 ## Rollback
 
-Re-points the running container at an **already-published** image — builds nothing,
-fast, and only affects the service whose repo you run it from.
+Changes the selected app's tag to an **already-published** image — builds nothing.
+The workflow still calls `deploy.sh`, which pulls and reconciles the whole legacy
+Compose stack. Other services can also be recreated if their pinned images or
+configuration changed; verify both app revisions after the rollback.
 
 1. **Find the last-good `sha-` tag.** From the app repo: `git log --oneline main`
    → copy the full 40-char SHA of the known-good commit → the tag is `sha-<sha>`.
    (Or browse the GHCR package's **Tags** and pick the `sha-…` before the bad one.)
 2. **Run it.** In the affected app repo: **Actions → deploy → Run workflow** →
    `image_tag = sha-<40hex>` → Run. Sets `BACKEND_TAG` / `FRONTEND_TAG` in the box
-   `.env`, pulls that image, restarts that one service.
+   `.env`, then pulls and reconciles the legacy stack as described above.
 3. **Confirm** (see below).
 
 **Roll forward again:** merge+promote a fix (auto-deploys `latest`), or run the
