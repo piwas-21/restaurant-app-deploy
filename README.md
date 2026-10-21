@@ -102,9 +102,11 @@ validation attempts while DNS still points at the old IP. Cutover = point DNS, t
   and re-run migrations — do it *before* much fresh data accrues (see ../docs/plans/HETZNER-MIGRATION-PLAN.md §6).
 - **Updates (auto-deploy):** merge to `develop` → promote to `main` → each repo's `build-image`
   workflow publishes `:latest` + `:sha-<commit>`, then its **`deploy.yml` workflow SSHes into this
-  box and runs `deploy.sh` automatically** (no manual step). Each repo deploys only **its own**
-  service (`BACKEND_TAG` / `FRONTEND_TAG` in `.env`). To deploy/roll back by hand, set the service
-  tag and run `./deploy.sh` (e.g. `BACKEND_TAG=sha-<commit> ./deploy.sh`).
+  box and runs `deploy.sh` automatically** (no manual step). Each repo overrides only **its own
+  image tag** (`BACKEND_TAG` / `FRONTEND_TAG` in `.env`). `deploy.sh` then pulls and reconciles the
+  **whole legacy Compose stack**; another service can also be recreated if its pinned image or
+  configuration changed. Verify both app revisions after a rollout. To deploy/roll back by hand,
+  set the service tag and run `./deploy.sh` (e.g. `BACKEND_TAG=sha-<commit> ./deploy.sh`).
 - **Rollback** is a first-class workflow: in the affected repo, **Actions → deploy → Run workflow**
   with `image_tag = sha-<40hex>` (or `latest` to roll forward). Full runbook:
   `<repo>/docs/runbooks/DEPLOYMENT.md`.
@@ -133,6 +135,6 @@ via `workflow_dispatch` (manual deploy/rollback to a chosen GHCR tag) and SSHes 
    `echo 'rumi ALL=(root) NOPASSWD: /usr/bin/chown -h * /opt/rumi/deploy/app-secrets.json' > /etc/sudoers.d/rumi-deploy && chmod 440 /etc/sudoers.d/rumi-deploy`.
    The rule is pinned to that exact invocation (with `-h`, so it can't be pointed at a symlink) — **never** `NOPASSWD:ALL` or bare `chown`, which a compromised deploy user could turn into root.
    **Upgrading a box provisioned before 2026-07-03:** an earlier version wrote `/etc/sudoers.d/rumi` with `NOPASSWD:ALL`. Re-run `provision.sh` (it now `rm -f`s that file) or delete it by hand: `rm -f /etc/sudoers.d/rumi`.
-4. `deploy.yml` wraps the remote call in `flock -n /tmp/rumi-deploy.lock` so a frontend and
-   backend deploy firing at the same moment serialize instead of racing, and passes the chosen
-   tag via appleboy `envs` (not string-interpolated).
+4. `deploy.yml` wraps the remote call in `flock -w 300 /tmp/rumi-deploy.lock` so a frontend and
+   backend deploy firing at the same moment wait up to five minutes for the shared lock, and
+   passes the chosen tag via appleboy `envs` (not string-interpolated).
