@@ -514,7 +514,7 @@ tenants:
     currency: EUR
     locale: nl-NL
     languages: [nl]
-    modules: [core]
+    modules: [core, reservations]
     template: craft
     pwa_theme_color: "#a92521"
     pwa_background_color: "#fff8ef"
