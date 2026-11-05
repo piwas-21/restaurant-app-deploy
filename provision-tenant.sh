@@ -99,6 +99,16 @@ if [[ -n "$REG_ADMIN_EMAIL_ENV" ]]; then
   [[ -z "$REG_ADMIN_EMAIL" ]] || { echo "ERROR: choose admin_email or admin_email_env, never both" >&2; exit 1; }
   REG_ADMIN_EMAIL="$(python3 resolve-tenant-admin-email.py "$REG_ADMIN_EMAIL_ENV")"
 fi
+preview_caddy=()
+if [[ "$REG_STATUS" == "preview" ]]; then
+  [[ "$REG_BOX" == "staging" && "$REG_MODULES" == "core" ]] \
+    || { echo "ERROR: preview tenants must use box: staging and modules: [core]" >&2; exit 1; }
+  preview_rules="tenants/templates/preview-guard.caddy.tpl"
+  preview_marker='^[[:space:]]*# __PREVIEW_GUARD__$'
+  [[ -s "$preview_rules" ]] && grep -q "$preview_marker" tenants/templates/site.caddy.tpl \
+    || { echo "ERROR: missing preview Caddy guard or template marker" >&2; exit 1; }
+  preview_caddy=(-e "/$preview_marker/r $preview_rules")
+fi
 for f in name domain db db_role compose_project frontend_tag admin_email; do
   var="REG_$(echo "$f" | tr '[:lower:]' '[:upper:]')"
   [[ -n "${!var}" ]] || { echo "ERROR: registry entry '$SLUG' missing required field '$f'" >&2; exit 1; }
@@ -1175,6 +1185,7 @@ fi
 echo "==> Caddy site block + validate + reload"
 sed -e "s|__SLUG__|${SLUG}|g" \
     -e "s|__DOMAIN__|${REG_DOMAIN}|g" \
+    ${preview_caddy[@]+"${preview_caddy[@]}"} \
     tenants/templates/site.caddy.tpl > "caddy-tenants/${SLUG}.caddy"
 # Alias hostnames get a permanent, method-preserving redirect to the canonical origin,
 # appended to the same file so teardown still removes everything in one unlink.
