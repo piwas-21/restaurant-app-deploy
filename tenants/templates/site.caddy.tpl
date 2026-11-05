@@ -5,6 +5,7 @@
 # (/dev-portal, /logs) — those stay on the box's primary site only.
 __DOMAIN__ {
 	encode zstd gzip
+	# __PREVIEW_GUARD__
 
 	# Tenant uploads — served off the tenant's bind-mounted uploads dir via the
 	# shared Caddy's read-only /srv/tenants parent mount.

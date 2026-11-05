@@ -549,6 +549,18 @@ hostname with **308**, including paths and query strings, and compare safe print
 validation through the aliases with the canonical endpoint. Keep the snapshots and old
 image available for rollback; do not restore a database over orders taken during cutover.
 
+### Read-only candidate previews
+
+Set `status: preview` with `box: staging` and `modules: [core]`. Release the
+registry and preview Caddy template before running `provision-tenant.sh <slug>`.
+Build the frontend with the restaurant's locale and `public_indexing=false`.
+The registry merge chain skips preview entries, so provision them explicitly.
+
+The generated site sends `X-Robots-Tag: noindex, nofollow` and returns HTTP 403
+for methods other than GET, HEAD and OPTIONS. Load the catalogue and restaurant
+profile through the tenant's internal backend from the staging box. Check a
+public menu GET and a POST to the same API host before sharing the preview.
+
 ### Tenant database isolation (`harden-tenant-db-access.sh`)
 
 Every tenant gets its own database on the shared Postgres — there is no `TenantId`
