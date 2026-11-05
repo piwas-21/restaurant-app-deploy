@@ -227,7 +227,7 @@
 #             Only reason it exists: an alarm that is red for weeks because a third party
 #             has not acted stops being an alarm. See obresse below, the case it was
 #             written for.
-#   status:   provisioning -> active -> retired (descriptive; keep honest)
+#   status:   provisioning -> active -> retired; preview is a read-only staging showcase
 #
 #   ── Which tenants a FRONTEND release reaches (2026-08-30) ─────────────────────────
 #   A frontend tenant image is NOT re-pullable: NEXT_PUBLIC_* are baked at BUILD time, so
@@ -498,3 +498,25 @@ tenants:
     template: classic
     admin_email: mcdoner@solutioneva.com
     city: Orchamps-Vennes
+
+  pidegrill-preview:
+    name: Pide & Grill
+    status: preview
+    managed: scripts
+    box: staging
+    domain: pidegrill-preview.sofrapiwas.com
+    domain_mode: subdomain
+    db: tenant_pidegrill_preview
+    db_role: tenant_pidegrill_preview
+    compose_project: tenant-pidegrill-preview
+    backend_tag: latest
+    frontend_tag: tenant-pidegrill-preview
+    currency: EUR
+    locale: nl-NL
+    languages: [nl]
+    modules: [core]
+    template: craft
+    pwa_theme_color: "#a92521"
+    pwa_background_color: "#fff8ef"
+    admin_email_env: TENANT_BOOTSTRAP_PIDEGRILL_PREVIEW_ADMIN_EMAIL
+    city: Apeldoorn
