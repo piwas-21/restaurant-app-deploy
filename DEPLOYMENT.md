@@ -551,8 +551,10 @@ image available for rollback; do not restore a database over orders taken during
 
 ### Read-only candidate previews
 
-Set `status: preview` with `box: staging` and `modules: [core]`. Release the
-registry and preview Caddy template before running `provision-tenant.sh <slug>`.
+Set `status: preview` with `box: staging` and `modules: [core]`. Use
+`modules: [core, reservations]` to show a sample floor plan and available times.
+Label the layout as a sample and explain that this preview cannot submit a booking.
+Release the registry and preview Caddy template before running `provision-tenant.sh <slug>`.
 Build the frontend with the restaurant's locale and `public_indexing=false`.
 The registry merge chain skips preview entries, so provision them explicitly.
 
