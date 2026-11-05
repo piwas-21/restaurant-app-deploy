@@ -101,8 +101,8 @@ if [[ -n "$REG_ADMIN_EMAIL_ENV" ]]; then
 fi
 preview_caddy=()
 if [[ "$REG_STATUS" == "preview" ]]; then
-  [[ "$REG_BOX" == "staging" && "$REG_MODULES" == "core" ]] \
-    || { echo "ERROR: preview tenants must use box: staging and modules: [core]" >&2; exit 1; }
+  [[ "$REG_BOX" == "staging" && ( "$REG_MODULES" == "core" || "$REG_MODULES" == "core,reservations" ) ]] \
+    || { echo "ERROR: preview tenants require box: staging and modules: [core] or [core, reservations]" >&2; exit 1; }
   preview_rules="tenants/templates/preview-guard.caddy.tpl"
   preview_marker='^[[:space:]]*# __PREVIEW_GUARD__$'
   [[ -s "$preview_rules" ]] && grep -q "$preview_marker" tenants/templates/site.caddy.tpl \
