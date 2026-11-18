@@ -563,6 +563,38 @@ for methods other than GET, HEAD and OPTIONS. Load the catalogue and restaurant
 profile through the tenant's internal backend from the staging box. Check a
 public menu GET and a POST to the same API host before sharing the preview.
 
+### Interactive Pide & Grill demo
+
+`pidegrill-preview` is an interactive staging demo (`status: active`), not a
+read-only `preview`. The latter rejects every POST/PUT/DELETE, including login
+and basket writes. Keep `public_indexing: false` and rebuild its frontend from
+the released frontend commit with the registry's Dutch/EUR/craft settings.
+Re-provision this slug after the registry release to remove the write guard and
+apply its staff modules. This does not make the restaurant a production tenant.
+
+Before allowing public writes, capture its email transport on the staging box;
+never use the restaurant's real inbox for demo notifications. Start the private sink
+with `docker compose -f tenants/pidegrill-demo-mail.yml up -d`. In this tenant's
+box-local `app-secrets.json`, set `EmailSettings.Provider=Smtp`,
+`SmtpHost=pidegrill-demo-mail`, `SmtpPort=1025`, `EnableSsl=false`,
+`UseAuthentication=false`, `EmailsEnabled=true`, and `LogEmailsOnly=false`.
+Recreate its backend to load the transport settings. The sink has no published
+ports; inspect its HTTP API on port 8025 from the private Docker network. Keep the existing
+box-local secrets and rollback copies private. Enable the desired order types
+through authenticated `PUT /api/OrderTypeConfiguration`, and replace the landing
+copy saying orders/bookings are disabled with an explicit demonstration notice.
+The floor plan remains illustrative. `online-payments` is absent: demonstrate
+pay-at-restaurant checkout, never real card charges.
+
+Verify the public origin, not just the internal backend: add a variant and a
+simple product, edit quantities, reload the cart, submit a guest order, process
+it through cashier/kitchen, and create/approve/cancel a sample reservation.
+Check login/logout, table service, mobile cart, and noindex/robots policy. Use
+clearly labelled demo records and cancel unfinished test orders/bookings.
+Rollback to read-only mode by restoring `status: preview` with `[core,
+reservations]`, releasing, and re-provisioning this slug; keep captured email
+transport in place. Do not restore a database over subsequent demo activity.
+
 ### Tenant database isolation (`harden-tenant-db-access.sh`)
 
 Every tenant gets its own database on the shared Postgres — there is no `TenantId`
