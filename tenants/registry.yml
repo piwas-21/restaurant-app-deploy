@@ -499,9 +499,11 @@ tenants:
     admin_email: mcdoner@solutioneva.com
     city: Orchamps-Vennes
 
+  # Interactive staging demo; orders/bookings are demonstration data only.
+  # Box-local email transport is captured; online-payments is intentionally absent.
   pidegrill-preview:
     name: Pide & Grill
-    status: preview
+    status: active
     managed: scripts
     box: staging
     domain: pidegrill-preview.sofrapiwas.com
@@ -514,7 +516,11 @@ tenants:
     currency: EUR
     locale: nl-NL
     languages: [nl]
-    modules: [core, reservations]
+    public_indexing: false
+    public_default_locale: nl
+    public_home_locales: [nl]
+    public_menu_locales: [nl]
+    modules: [core, kitchen-board, cashier, server, reservations, loyalty, printing]
     template: craft
     pwa_theme_color: "#a92521"
     pwa_background_color: "#fff8ef"

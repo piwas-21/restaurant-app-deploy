@@ -1,0 +1,24 @@
+# Private SMTP sink for the interactive Pide & Grill staging demo.
+# No host ports: inspect captured messages from the deploy_rumi network only.
+name: pidegrill-demo-mail
+services:
+  mailpit:
+    image: axllent/mailpit:v1.29.7
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
+    environment:
+      MP_DATABASE: /data/mailpit.db
+      MP_MAX_MESSAGES: 500
+    volumes:
+      - captured-mail:/data
+    networks:
+      rumi:
+        aliases:
+          - pidegrill-demo-mail
+networks:
+  rumi:
+    external: true
+    name: deploy_rumi
+volumes:
+  captured-mail:
