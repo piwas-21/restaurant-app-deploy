@@ -586,6 +586,15 @@ copy saying orders/bookings are disabled with an explicit demonstration notice.
 The floor plan remains illustrative. `online-payments` is absent: demonstrate
 pay-at-restaurant checkout, never real card charges.
 
+This demo uses the six staff/table workflow switches in §Table accounts,
+amendments and individual payments: enable TableAccountV1, OrderAmendmentsV1,
+TableGuestVisitsV1, TableAccountPaymentsV1, TableVisitReadinessV1 and
+ServerAccountCollectionV1 in its box-local `.env`, validate, then recreate only
+its backend. Keep TableGuestAccountPaymentsV1 off. Modules alone do not enable
+the native kitchen board or table accounts. Reset the eight active sample tables
+to Available before a demonstration; inactive tables remain closed. These choices
+survive re-provisioning and apply only to this isolated demonstration tenant.
+
 Verify the public origin, not just the internal backend: add a variant and a
 simple product, edit quantities, reload the cart, submit a guest order, process
 it through cashier/kitchen, and create/approve/cancel a sample reservation.
