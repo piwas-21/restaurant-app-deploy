@@ -22,11 +22,8 @@ run-name: token-check ${{ github.event_name }}
 # WHAT A GREEN RUN HERE IS WORTH — the point is to be exact about this, because a check
 # that passes vacuously is worse than no check:
 #
-#   * Both repos are PUBLIC. A `GET /repos/...` therefore returns 200 for ANY valid
-#     token no matter which repositories it selected, so a read proves NOTHING about
-#     scope. (Measured 2026-08-01: the deploy token answers 200 for the frontend repo.)
-#     It does still separate alive from dead — a revoked or expired token gets 401 even
-#     on a public repo, measured the same day.
+#   * Repository metadata access is separate from reading source revisions. Check the
+#     same commit endpoint that provisioning smoke uses, as well as workflow dispatch.
 #   * For a fine-grained PAT the `permissions` block the API returns describes the
 #     CALLER's role on the repo, not the token's grant. So write capability is proved
 #     only by writing. Both checks below perform a real write.
@@ -67,6 +64,7 @@ env:
   # workflow_dispatch resolves the workflow file from there — a probe that only reached
   # `main` would be undispatchable, the same seam that bit the O3 chain's run-name.
   FRONTEND_REF: develop
+  FRONTEND_BUILD_REF: main
   PROBE_WORKFLOW: token-probe.yml
   EXPIRY_FAIL_DAYS: "21"
   EXPIRY_WARN_DAYS: "60"
@@ -201,6 +199,17 @@ jobs:
             fi
           fi
 
+          # Metadata and Actions grants can succeed while this fails on a private repo.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 \
+                   -H "Authorization: Bearer $FRONTEND_DISPATCH_TOKEN" \
+                   -H "Accept: application/vnd.github+json" \
+                   "https://api.github.com/repos/${FRONTEND_REPO}/commits/${FRONTEND_BUILD_REF}" || echo 000)
+          case "$code" in
+            200) say "OK     GET .../commits/${FRONTEND_BUILD_REF} -> 200: frontend revision is readable" ;;
+            403|404) fail "frontend commit read -> $code: check Contents: read on ${FRONTEND_REPO}. Provisioning smoke cannot resolve its build revision." ;;
+            *) fail "frontend commit read -> $code (unexpected)" ;;
+          esac
+
           # The write. `POST .../dispatches` needs Actions: write and answers 403 without
           # it, so a 204 is the proof — the no-op token-probe.yml exists in the frontend
           # repo purely so this can be asserted without building a tenant image.
@@ -250,9 +259,8 @@ jobs:
             cat /tmp/frontend.txt 2>/dev/null || echo "(the step produced no output — it did not run)"
             echo '```'
             echo "### What this run did not prove"
-            echo "- **Neither token's repository scoping.** Both repos are public, so any valid"
-            echo "  token reads either one; scope is enforced when the PAT is minted and is not"
-            echo "  observable afterwards. A green run is not evidence of least privilege."
+            echo "- **Exact repository scope.** Confirm each token's selected repositories"
+            echo "  in its GitHub settings. A successful request shows access to its target."
             if [ "${FULL:-0}" != "1" ]; then
               echo "- **\`Pull requests: write\` on the deploy token** — the weekly run stops at"
               echo "  \`POST /git/refs\`. The monthly run (first Monday) and \`full: true\` walk the"

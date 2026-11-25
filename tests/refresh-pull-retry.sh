@@ -46,12 +46,28 @@ if [[ "${1:-}" == "compose" ]]; then
       until_n="$(cat "$TMPDIR_FOR_STUB/compose_pull_fails_until" 2>/dev/null || echo 0)"
       (( n > until_n )) && exit 0 || exit 1
       ;;
-    config) log "compose-config"; echo "ghcr.io/piwas-21/restaurant-app-frontend:tenant-acme"; exit 0 ;;
+    config)
+      log "compose-config $*"
+      [[ "$*" == "config --format json "* ]] || exit 1
+      cat <<'JSON'
+{
+  "services": {
+    "redis": {"image": "redis:7-alpine"},
+    "backend-acme": {"image": "ghcr.io/piwas-21/restaurant-app-backend:latest"},
+    "frontend-acme": {
+      "depends_on": {"backend-acme": {"condition": "service_started"}},
+      "image": "ghcr.io/piwas-21/restaurant-app-frontend:tenant-acme"
+    },
+    "frontend-image-missing": {"build": {"context": "."}}
+  }
+}
+JSON
+      exit 0 ;;
     *) exit 0 ;;
   esac
 fi
 if [[ "${1:-}" == "pull" ]]; then
-  log "direct-pull"
+  log "direct-pull ${3:-}"
   [[ "$(cat "$TMPDIR_FOR_STUB/direct_pull_ok" 2>/dev/null || echo no)" == "yes" ]] && exit 0 || exit 1
 fi
 exit 0
@@ -91,9 +107,16 @@ echo "when compose pull is exhausted it falls back to a DIRECT pull:"
 # `docker compose pull` re-resolves the manifest even when the tag is already local, so it can
 # fail where a plain `docker pull` of the same image succeeds — that is what happened on the box.
 reset 99 yes
+expected_image="ghcr.io/piwas-21/restaurant-app-frontend:tenant-acme"
+if [[ "$(service_image "$TMP/tenant" frontend-acme)" == "$expected_image" ]]; then
+  pass "revision reporting resolves the named frontend despite dependencies appearing first"
+else
+  bad  "expected the specific frontend image for revision reporting"
+fi
 if pull_service "$TMP/tenant" frontend-acme >/dev/null 2>&1 \
-   && [[ "$(count compose-pull)" == 3 && "$(count direct-pull)" == 1 ]]; then
-  pass "3 compose attempts, then one direct pull that succeeds"
+   && [[ "$(count compose-pull)" == 3 && "$(count direct-pull)" == 1 ]] \
+   && grep -Fxq "direct-pull $expected_image" "$TMP/calls"; then
+  pass "3 compose attempts, then one direct pull of the exact frontend image"
 else
   bad  "expected 3 compose pulls then a direct pull, calls were: $(calls)"
 fi
@@ -111,19 +134,13 @@ echo "an unresolvable service name is refused rather than guessed at:"
 # the failed pull and the `[[ -z "$image" ]]` guard is never the thing under test — deleting that
 # guard outright still passed. Now only the guard can produce this result.
 reset 99 yes
-cat > "$TMP/bin/docker" <<'STUB'
-#!/usr/bin/env bash
-[[ "${1:-}" == "compose" && "${2:-}" == "config" ]] && exit 1   # no image resolves
-[[ "${1:-}" == "compose" ]] && exit 1                            # compose pull always fails
-[[ "${1:-}" == "pull" ]] && exit 0                               # a direct pull WOULD work
-exit 0
-STUB
-chmod +x "$TMP/bin/docker"
-if pull_service "$TMP/tenant" frontend-nope >/dev/null 2>&1; then
-  bad  "returned success although no image could even be resolved"
-else
-  pass "returns non-zero when the service has no resolvable image"
-fi
+for service in frontend-nope frontend-image-missing; do
+  if pull_service "$TMP/tenant" "$service" >/dev/null 2>&1 || [[ "$(count direct-pull)" != 0 ]]; then
+    bad  "attempted a direct pull without an image for $service"
+  else
+    pass "refuses fallback without an image for $service"
+  fi
+done
 
 echo "the ROLL never goes back to the registry — the whole point of the retry above:"
 # This is the call site the previous round left untested, and it is where the 2026-09-02 incident

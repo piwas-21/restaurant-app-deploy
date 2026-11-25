@@ -112,8 +112,15 @@ jobs:
           FRONTEND_DISPATCH_TOKEN: ${{ secrets.FRONTEND_DISPATCH_TOKEN }}
         run: |
           set -euo pipefail
-          sha="$(GH_TOKEN="$FRONTEND_DISPATCH_TOKEN" gh api \
-                  "repos/${FRONTEND_REPO}/commits/${FRONTEND_REF}" --jq .sha)"
+          if ! sha="$(GH_TOKEN="$FRONTEND_DISPATCH_TOKEN" gh api \
+                  "repos/${FRONTEND_REPO}/commits/${FRONTEND_REF}" --jq .sha)"; then
+            echo "::error::Cannot read the frontend build revision. Check FRONTEND_DISPATCH_TOKEN for Contents: read on ${FRONTEND_REPO} (see DEPLOYMENT.md)."
+            exit 1
+          fi
+          if [[ ! "$sha" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::GitHub returned no valid revision for ${FRONTEND_REPO}@${FRONTEND_REF}."
+            exit 1
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "${FRONTEND_REPO}@${FRONTEND_REF} is at $sha"
 
