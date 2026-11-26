@@ -805,10 +805,18 @@ not a state to hand a paying customer.
 re-run shows a green provision and changes nothing. The script detects the mismatch and
 prints the exact one-line hand-fix plus the compose restart. Treat that as a real step.
 
-Setting the var requires a Resend plan that allows a second domain (free tier is **one**,
-already spent on `rumirestaurant.ch`, **and** caps sending at 100/day) and DKIM/SPF
-published **by hand** — `sofrapiwas.com`'s zone is not writable through `domainio-dns.sh`
-(domainio#231). Full owner checklist: the workspace repo's `docs/plans/EMAIL-IDENTITY-PLAN.md`.
+The shared Resend identity uses `send.sofrapiwas.com`. Use the zone-relative host `send`
+for the SPF and MX records in the `sofrapiwas.com` zone. The workspace email identity plan
+owns the current DKIM, sending and DMARC configuration.
+
+**Removing an obsolete record.** Confirm the registrar list succeeds for the record type.
+Record the exact type, zone-relative host and value from `./domainio-dns.sh list sofrapiwas.com`.
+`./domainio-dns.sh delete <zone> <TYPE> <host> '<value>'` requires one exact match. Pass the
+value as one shell argument, including any spaces in TXT records. Confirm the registrar list
+no longer contains it. Check all authoritative nameservers and at least two recursive
+resolvers, then verify the canonical mail records as a positive control. If the registrar list
+is already clear and DNS still varies, keep the propagation check open and leave the live
+records in place.
 
 ### Module runtime enforcement (S11 — backend #268, sofra ADR-010)
 
@@ -1306,77 +1314,72 @@ Release the frontend's new `build-tenant-image.yml` inputs **before** the provis
 forwards them: GitHub rejects an undeclared dispatch input instead of ignoring it. Validate the
 result with the workspace [public-discovery runbook](../docs/runbooks/public-search-discovery.md).
 
-The table above is the whole story for the **backend**, whose image is domain-agnostic,
-so a release is a `pull` + `up -d`. It is **not** the story for the frontend, and the
-difference cost two live tenants a release each.
+Production frontend images use per-tenant build inputs. `NEXT_PUBLIC_*` is baked into
+Next.js, so each active release-tracking tenant needs a build before its container is refreshed.
+RUMI rolls through the frontend `deploy.yml` workflow. Demo follows `develop` through
+`build-demo-tenant.yml`.
 
-`NEXT_PUBLIC_*` are baked into the Next.js bundle at **build** time, so a tenant frontend
-image cannot be re-pulled — there is nothing new under that tag to pull. Each tenant needs
-its **own rebuild** of the released source (`build-tenant-image.yml`), and until 2026-08-30
-the only thing that ever dispatched that build was `provision-on-registry-merge.yml`, which
-does *first provisioning only* by its own header. So a self-serve tenant was built on the
-day it was created and never again.
-
-Measured that day with each host's own `GET /api/frontend/version`, against frontend `main`
-= `fa978f99`:
-
-| host | served | |
-|---|---|---|
-| `www.rumirestaurant.ch` | `fa978f9` | current — the prod stack, rolled by frontend `deploy.yml` |
-| `demo.sofrapiwas.com` | develop tip | current — rebuilt by `build-demo-tenant.yml` on every develop push |
-| `kebabdilhan.sofrapiwas.com` | `9de1f87` | **one release behind** |
-| `obresse.sofrapiwas.com` | `cd395d7` | **eleven days behind** |
-
-The two real reseller tenants were the only two with no builder at all. The registry was
-correct throughout; the trigger was absent — the same sentence `refresh-tenant-images.sh`
-writes about the backend side of this.
-
-The chain that closes it:
-
-```
-frontend build-image (main)  ->  frontend release-tenant-images.yml
-      -> list-release-tenants.sh (THIS repo, checked out)   # who, and with what
-      -> build-tenant-image.yml per tenant                  # REBUILD
-      -> ./refresh-tenant-images.sh frontend <tag>          # roll, on that tenant's box
+```text
+frontend build-image (main) → frontend release-tenant-images.yml
+  → list-release-tenants.sh from deploy/develop
+  → build-tenant-image.yml per eligible tenant
+  → refresh-tenant-images.sh frontend <tag> on that tenant's box
 ```
 
-Selection is registry-driven — `managed: scripts` + `status: active` + `backend_tag: latest`
-— so a tenant created tomorrow is included on the day it exists, and `demo` (a develop
-showcase) and RUMI (legacy) stay out. Run it by hand any time:
+The plan selects `managed: scripts`, `status: active`, `backend_tag: latest` and requires
+resolving canonical DNS. The frontend needs its own repository's Actions secret
+`DEPLOY_REGISTRY_READ_TOKEN` to read `piwas-21/restaurant-app-deploy` while it is private.
+See [credential scope and verification](docs/runbooks/rotate-secrets.md#github-actions-cross-repository-credentials).
+
+Inspect the plan from the exact `develop` commit that owns the current registry:
 
 ```bash
-./list-release-tenants.sh          # JSON plan on stdout, reasons on stderr; reads only
+./list-release-tenants.sh > release-plan.json
 ```
 
-> ⚠ **A frontend refresh is NOT a safe no-op, and this is the part to remember.** It
-> re-BAKES the registry's `domain` as the bundle's origin. If that hostname does not
-> resolve, the refresh does not leave the tenant where it was — it replaces a working
-> bundle with one whose every API call, image and fetch dies, on a host ACME can never
-> certify either. So the plan **refuses** a tenant whose `domain` does not resolve.
->
-> That is not hypothetical: `obresse` was moved to the partner's own zone on 2026-08-21,
-> the partner has never published the A record, and the box still serves it on the pre-move
-> alias `obresse.sofrapiwas.com` (proven by the running bundle's own baked CSP). Stale, and
-> **working**. An automation that "helpfully" refreshed it would have killed it. A known,
-> owner-accepted block is acknowledged with `frontend_refresh_blocked:` on the registry
-> entry, which makes the refusal loud instead of fatal — and deleting that key re-arms it.
+The selector reports exclusions and refused entries separately. Investigate an
+unacknowledged refusal before continuing. `frontend_refresh_blocked:` records the specific
+reason an acknowledged tenant is held. A build uses the canonical `domain` for its API,
+image and public URLs, so never substitute a responding alias for an unresolved domain.
 
-**Verifying a tenant is on the release** — build identity plus one independent
-user-visible artifact of the same release, and never by mutating that restaurant's data:
+#### Frontend release when the registry checkout fails
 
-```bash
-curl -s https://<tenant-domain>/api/frontend/version   # commit must equal frontend main
-curl -s -o /dev/null -w '%{http_code}\n' https://<tenant-domain>/manifest.webmanifest
-```
+1. Confirm `build-image` succeeded on the exact frontend `main` release commit and confirm
+   RUMI serves that revision. When the change needs a backend contract, verify that revision
+   on every affected host before frontend rollout.
+2. Generate the selection above from the private deploy repository. Use only the eligible
+   rows and keep a record of the registry SHA. Dispatch frontend `build-tenant-image.yml` on
+   `main` for each eligible tenant. Set `source_ref` to the full released frontend SHA and
+   copy `domain` to `tenant_domain` and `name` to `restaurant_name`. Also forward `image_tag`,
+   `template`, `currency`, `locale`, `public_default_locale`, `public_home_locales`,
+   `public_menu_locales`, `public_indexing`, `pwa_theme_color` and `pwa_background_color`
+   from that row so template, discovery and branding stay attached to the tenant.
+3. Check the exact dispatch run for each tag and confirm its build published both `<tag>`
+   and `<tag>-sha-<full release SHA>` on the same digest. If the workflow partially built
+   the fleet, reuse each already verified image and dispatch the missing ones only.
+4. Rerun the selector before rolling and compare the complete build input row with the
+   original plan. A changed row needs a new build. On the registered box, confirm its synced
+   registry owns the same slug and tag, no other nonretired service on that box matches the
+   tag, and the tenant's Compose service resolves to the intended image. Verify the moving
+   tag still points to the pinned build's digest when pulling it. Use the normal deploy lock
+   for the refresh on that box:
 
-**Which tag a tenant should carry.** `:latest` (released code) for a paying
-customer; `:staging` (the develop build) only for a showcase like `demo`. The
-sofra control plane emits `latest` for every generated entry — a showcase is a
-hand-edit at the review checkpoint. The distinction is not cosmetic: a
-`:staging` tenant has **develop's EF migrations applied to its database** on
-every develop merge, and that is not reversible by re-pointing the image.
-A moving tag on any box other than staging is never refreshed at all;
-`provision-tenant.sh` warns on exactly that.
+   ```bash
+   cd /opt/rumi/deploy
+   flock -w 300 -E 99 /tmp/rumi-deploy.lock ./refresh-tenant-images.sh frontend <tag>
+   ```
+
+5. Read `/api/frontend/version` and `/api/health` from each canonical host. Check the
+   frontend revision against the released SHA or its reported prefix. Confirm the expected
+   manifest, home/menu locales and indexing behavior. Preserve the tenant's modules and
+   feature flags and keep all production verification read-only.
+
+The automatic release and provisioning checks use different credentials. Track restoration
+of the unattended frontend path in [frontend #1068](https://github.com/piwas-21/restaurant-app-frontend/issues/1068).
+
+**Release tracks.** `backend_tag: latest` follows `main`. `backend_tag: staging` follows
+`develop` and receives its EF migrations. Moving the image back leaves any already applied
+migrations in the tenant's database.
 
 ## Manual deploy / redeploy (no rollback)
 
@@ -1431,29 +1434,18 @@ workflow with `image_tag = latest` to clear the pin.
 >    That re-points `:latest` server-side at the good build. Then, because
 >    `retag-mutable-tags` is `workflow_dispatch`-only and therefore does not chain
 >    `refresh-tenants.yml`, finish by hand: re-run the prod `deploy` dispatch with
->    `image_tag = latest`, and on the **staging** box run
->    `./refresh-tenant-images.sh backend latest` — which now genuinely repairs the
->    tenants, because `:latest` is good again.
+>    `image_tag = latest`, and on the **staging** box run the tenant refresh under the deploy
+>    lock from `/opt/rumi/deploy`:
 >
-> **One tenant IS affected today — measured 2026-08-25, not assumed.** `obresse`
-> (`status: active`, `managed: scripts`, `box: staging`, `backend_tag: latest`) rides the
-> same moving tag prod does. `refresh-tenants.yml` run `32795328126` recreated
-> `tenant-obresse-backend-obresse-1` from `ghcr.io/piwas-21/restaurant-app-backend:latest`
-> at `2026-08-25T00:52:24Z`, on the **same digest** prod's `deploy-backend-1` runs
-> (`sha256:2ebfa476…`). The other three registry entries are not: `demo` is on
-> `:staging`, `smoke` is `retired`, and RUMI itself is `managed: legacy` on prod, i.e.
-> the prod stack the dispatch already rolls.
+>    ```bash
+>    flock -w 300 -E 99 /tmp/rumi-deploy.lock ./refresh-tenant-images.sh backend latest
+>    ```
 >
-> So a prod-only image rollback leaves **obresse on the newer build** — a tenant on a
-> different box running a build prod has just rejected, with whatever migrations that
-> build applied to the tenant's own database. Repairing it is step 4 above, and note
-> **which box**: obresse lives on **staging**, so the `./refresh-tenant-images.sh backend
-> latest` line runs there even though the tag being repaired is the one prod moves. Check
-> what it is actually on before and after:
->
-> ```bash
-> bash .ssh/staging.sh 'docker inspect tenant-obresse-backend-obresse-1 --format "{{.Config.Image}} {{.Image}} {{.State.StartedAt}}"'
-> ```
+> Verify the currently active `latest` tenants from the registry, including their box,
+> before and after recovery. On each affected box, inspect the actual container, image
+> ID and start time, then read `/api/health` and `/api/frontend/version` from the tenant's
+> canonical domain. Compare `backend.commit` to the intended restored SHA or its reported
+> prefix. The rollback workflow's success covers the RUMI stack only.
 
 ---
 
