@@ -33,6 +33,13 @@ esac
 # registry and GHCR both use before it is compared or printed.
 [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "ERROR: implausible tag '$TAG'" >&2; exit 2; }
 
+# A manual release can require the digest published under its immutable tag.
+if [[ "${EXPECTED_IMAGE_DIGEST+x}" == x && ! "${EXPECTED_IMAGE_DIGEST-}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "ERROR: EXPECTED_IMAGE_DIGEST must be a full sha256 digest" >&2
+  exit 2
+fi
+EXPECTED_IMAGE_DIGEST="${EXPECTED_IMAGE_DIGEST-}"
+
 [[ -f .env ]] || { echo "ERROR: box .env missing" >&2; exit 1; }
 [[ -f tenants/registry.yml ]] || { echo "ERROR: tenants/registry.yml missing (sync the deploy repo first)" >&2; exit 1; }
 python3 -c 'import yaml' 2>/dev/null || { echo "ERROR: python3-yaml missing (apt-get install -y python3-yaml)" >&2; exit 1; }
@@ -59,6 +66,11 @@ for slug, t in (reg.get("tenants") or {}).items():
     print(slug)
 PY
 )"
+
+if [[ -n "$EXPECTED_IMAGE_DIGEST" && ( -z "$SLUGS" || "$SLUGS" == *$'\n'* ) ]]; then
+  echo "ERROR: a digest-pinned refresh requires exactly one tenant for '$TAG' on '$BOX_ROLE'" >&2
+  exit 1
+fi
 
 if [[ -z "$SLUGS" ]]; then
   echo "==> No managed:scripts tenant on box '$BOX_ROLE' rides ${SERVICE_KIND}_tag='$TAG' — nothing to refresh"
@@ -135,10 +147,20 @@ pull_service() { # <dir> <svc> -> 0 when the service's image is present AND curr
 # `--no-deps` because a frontend roll otherwise starts `backend-<slug>` too, dragging ITS
 # `pull_policy: always` through the registry — an image this call never guarded, so a flaky GHCR on
 # the backend would fail a frontend-only roll.
-roll_service() { # <dir> <svc>
-  local dir="$1" svc="$2"
+roll_service() { # <dir> <svc> [<image-ref>]
+  local dir="$1" svc="$2" image="${3:-}" digests
+  if [[ -n "${EXPECTED_IMAGE_DIGEST:-}" ]]; then
+    if [[ "$image" != *":$TAG" ]]; then
+      echo "ERROR: configured image for '$svc' does not use '$TAG'" >&2
+      return 1
+    fi
+    digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image") || return 1
+    if ! grep -Fxq -- "${image%:*}@${EXPECTED_IMAGE_DIGEST}" <<< "$digests"; then
+      echo "ERROR: pulled image for '$svc' does not match the expected digest" >&2
+      return 1
+    fi
+  fi
   (cd "$dir" && docker compose up -d --no-deps --pull never "$svc")
-  return $?
 }
 # --- END pull_service ---
 
@@ -159,6 +181,10 @@ for SLUG in $SLUGS; do
   DIR="/opt/rumi/tenants/${SLUG}"
   SVC="${SERVICE_KIND}-${SLUG}"
   if [[ ! -f "$DIR/docker-compose.yml" ]]; then
+    if [[ -n "$EXPECTED_IMAGE_DIGEST" ]]; then
+      echo "ERROR: digest-pinned refresh found no Compose project for '$SLUG'" >&2
+      exit 1
+    fi
     # Registered but never provisioned on this box (or torn down): not an error.
     echo "==> skip ${SLUG}: $DIR/docker-compose.yml not present"
     continue
@@ -175,7 +201,7 @@ for SLUG in $SLUGS; do
   fi
   # Per-tenant failure must not abort the others, but must be reported: a silent
   # skip is the exact failure mode this script exists to end.
-  if pull_service "$DIR" "$SVC" && roll_service "$DIR" "$SVC"; then
+  if pull_service "$DIR" "$SVC" && roll_service "$DIR" "$SVC" "$IMAGE"; then
     REV_AFTER=""
     if [[ -n "$IMAGE" ]]; then
       REV_AFTER="$(image_revision "$IMAGE")"

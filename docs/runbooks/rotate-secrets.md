@@ -103,7 +103,8 @@ size. A cadence nobody keeps is worse than a trigger everybody understands.
 | `DEPLOY_REGISTRY_READ_TOKEN` | Frontend repository Actions secrets | `piwas-21/restaurant-app-deploy` only, Contents read |
 
 Set each replacement through the named repository's Actions secret settings. Record its
-expiry. Verify once both repositories are private so public access cannot mask a missing grant.
+expiry. Verify each credential while its target repository is private so public access cannot
+mask a missing grant.
 
 - After updating `FRONTEND_DISPATCH_TOKEN`, run the deploy repository's `token-check.yml`
   and `provisioning-smoke.yml` from `develop`. Require the frontend commit-read and workflow

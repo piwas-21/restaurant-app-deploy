@@ -1358,15 +1358,20 @@ image and public URLs, so never substitute a responding alias for an unresolved 
    and `<tag>-sha-<full release SHA>` on the same digest. If the workflow partially built
    the fleet, reuse each already verified image and dispatch the missing ones only.
 4. Rerun the selector before rolling and compare the complete build input row with the
-   original plan. A changed row needs a new build. On the registered box, confirm its synced
-   registry owns the same slug and tag, no other nonretired service on that box matches the
-   tag, and the tenant's Compose service resolves to the intended image. Verify the moving
-   tag still points to the pinned build's digest when pulling it. Use the normal deploy lock
-   for the refresh on that box:
+   original plan. A changed row needs a new build. On the registered box, compare the synced
+   registry with those inputs, check the canonical domain in its active Caddy route, and
+   confirm the Compose frontend service resolves to the intended repository and tag. Wait
+   for competing publishers of the same tag to finish. Pass the verified immutable image
+   digest to the refresh under the normal deploy lock. It checks for exactly one Compose
+   project, then checks the actual pulled digest before recreating the service. Verify the
+   box has synced the deploy release containing this support. Set `expected_digest` to the
+   verified `sha256:…` value and `tenant_tag` to the selector row's image tag.
 
    ```bash
    cd /opt/rumi/deploy
-   flock -w 300 -E 99 /tmp/rumi-deploy.lock ./refresh-tenant-images.sh frontend <tag>
+   grep -Fq 'EXPECTED_IMAGE_DIGEST must be a full sha256 digest' ./refresh-tenant-images.sh &&
+     EXPECTED_IMAGE_DIGEST="$expected_digest" flock -w 300 -E 99 /tmp/rumi-deploy.lock \
+       ./refresh-tenant-images.sh frontend "$tenant_tag"
    ```
 
 5. Read `/api/frontend/version` and `/api/health` from each canonical host. Check the
