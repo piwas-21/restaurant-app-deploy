@@ -37,6 +37,7 @@
 <!-- Exact commands (box.sh / staging.sh), what to check after, and the rollback path. -->
 - [ ] ...
 - [ ] Post-rollout: `verify-env.sh <staging|prod>` green (frontend + `/api/health` 200, cert sane)
+- [ ] Release only: after merging to `main`, run the two tree comparisons in [Releasing the deploy repository](../DEPLOYMENT.md#releasing-the-deploy-repository) and open the ancestry-only back-merge PR to `develop` if both are empty.
 
 ## Deploy notes
 - Requires manual action on box(es) after merge: no / yes (steps)
