@@ -1146,11 +1146,13 @@ away is the founder copying two `gh workflow run` commands out of the PR body.
    | trigger provenance | asserted before the checkout: the upstream run must be **this repo's `develop`**. `workflow_run` is the classic confused-deputy trigger — it carries this repo's secrets against a ref someone else chose — and this job holds the box SSH key plus a cross-repo dispatch token. A fork cannot cause it today (the sync only triggers on a `develop` push), but that is an assumption about another file, so it fails closed rather than trusting it |
 
    Needs the repo secret **`FRONTEND_DISPATCH_TOKEN`** (fine-grained PAT, repo access
-   `piwas-21/restaurant-app-frontend` only, **Actions: read and write** and
-   **Contents: read**). The Actions grant dispatches and watches the build. The
-   Contents grant lets provisioning smoke resolve `main` to the exact build revision
-   while the repository is private. After changing the secret, run `token-check.yml`
-   and `provisioning-smoke.yml` from `develop` and confirm both succeed.
+   `piwas-21/restaurant-app-frontend` only, **Actions: read and write**).
+   Provisioning smoke dispatches the no-op `token-probe.yml` on frontend `main`.
+   It reads the completed run by its returned ID and pins the smoke build to that
+   run's SHA. The tenant build also uses its own returned run ID for verification.
+   Smoke verifies the running image's full source revision under the provisioning lock.
+   After changing the secret, run `token-check.yml` and `provisioning-smoke.yml`
+   from `develop` while the frontend repository is private and confirm both succeed.
    Absent ⇒ the chain fails loudly and opens the issue
    rather than going quietly green — the failure mode `PROVISION_GITHUB_TOKEN` taught
    us. Calendar its expiry alongside that one.
