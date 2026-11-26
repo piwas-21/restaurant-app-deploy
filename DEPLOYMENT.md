@@ -1146,11 +1146,15 @@ away is the founder copying two `gh workflow run` commands out of the PR body.
    | trigger provenance | asserted before the checkout: the upstream run must be **this repo's `develop`**. `workflow_run` is the classic confused-deputy trigger — it carries this repo's secrets against a ref someone else chose — and this job holds the box SSH key plus a cross-repo dispatch token. A fork cannot cause it today (the sync only triggers on a `develop` push), but that is an assumption about another file, so it fails closed rather than trusting it |
 
    Needs the repo secret **`FRONTEND_DISPATCH_TOKEN`** (fine-grained PAT, repo access
-   `piwas-21/restaurant-app-frontend` only, **Actions: read and write** and
-   **Contents: read**). The Actions grant dispatches and watches the build. The
-   Contents grant lets provisioning smoke resolve `main` to the exact build revision
-   while the repository is private. After changing the secret, run `token-check.yml`
-   and `provisioning-smoke.yml` from `develop` and confirm both succeed.
+   `piwas-21/restaurant-app-frontend` only, **Actions: read and write**).
+   Provisioning smoke dispatches the no-op `token-probe.yml` on frontend `main`.
+   It reads the completed run by its returned ID and pins the smoke build to that
+   run's SHA. The tenant build also uses its own returned run ID for verification.
+   The workflow uses REST version `2022-11-28` with boolean `return_run_details: true`.
+   GitHub returns the run ID and URLs in the HTTP 200 response.
+   Smoke verifies the running image's full source revision under the provisioning lock.
+   After changing the secret, run `token-check.yml` and `provisioning-smoke.yml`
+   from `develop` while the frontend repository is private and confirm both succeed.
    Absent ⇒ the chain fails loudly and opens the issue
    rather than going quietly green — the failure mode `PROVISION_GITHUB_TOKEN` taught
    us. Calendar its expiry alongside that one.
@@ -1918,7 +1922,18 @@ the single `pg_dump` it always took is the seed of the archive rather than a lon
 `/opt/rumi/tenant-backups/`, and the tenant's uploads go with it. It refuses to drop a
 database it did not just archive. `--no-archive` exists for the `smoke` fixture only — a
 robot torn down 52 times a year must not file 52 archives of synthetic data next to real
-customers' (`provisioning-smoke.yml` passes it).
+customers'. The smoke workflow invokes the staging controller. It creates a fresh database
+and role in the reserved `rumi_ci_smoke_` namespace for each run attempt, records the
+created PostgreSQL identities, and checks them again immediately before removal.
+Teardown also checks its own lease, unchanged registry, and matching files and Docker
+resources. The ordinary provision, teardown and restore paths reserve this namespace for CI.
+Release and sync the controller and both lifecycle scripts before dispatching smoke. If
+custody is refused, inspect the lease and private diagnostics under
+`/opt/rumi/tenants/.provisioning-smoke` on the staging box before any manual recovery.
+The lease records the temporary quarantine name if PostgreSQL cleanup is interrupted.
+The route check uses the loopback `CADDY_ADMIN` listener declared in Compose. It checks that
+the running Caddy container matches when the setting is explicit. The existing Caddy default
+uses the same listener, so applying this change does not require a container recreate.
 
 Pre-2026-08-21 teardowns left a bare dump in `/opt/rumi/tenant-backups/`. Those files are
 still there and still valid; nothing deletes them.

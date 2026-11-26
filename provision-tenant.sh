@@ -35,7 +35,13 @@ SLUG="${1:?usage: $0 <slug>   (a tenant key in tenants/registry.yml)}"
 if [[ "${2:-}" == "--runtime-branding-only" ]]; then
   exec python3 ./tenants/render-runtime-branding.py "$SLUG" "${@:3}"
 fi
-[[ $# -eq 1 ]] || { echo "ERROR: unknown provisioning mode" >&2; exit 2; }
+if [[ "${2:-}" == "--smoke-lease" ]]; then
+  [[ $# -eq 2 && "$SLUG" == smoke && "${SMOKE_REGISTRY_SHA:-}" =~ ^[a-f0-9]{64}$ ]] ||
+    { echo "ERROR: missing smoke lease registry identity" >&2; exit 2; }
+elif [[ $# -ne 1 || "$SLUG" == smoke ]]; then
+  echo "ERROR: unknown provisioning mode or smoke fixture without its controller" >&2
+  exit 2
+fi
 # shellcheck source=tenant-feature-flags.sh
 source ./tenant-feature-flags.sh
 
@@ -70,11 +76,16 @@ BOX_STRIPE_KEY="$(grep -E '^STRIPE_PLATFORM_API_KEY=' .env | cut -d= -f2- || tru
 PLATFORM_MAIL_DOMAIN="$(grep -E '^PLATFORM_MAIL_DOMAIN=' .env | cut -d= -f2- | tr -d '"'"'"'' || true)"
 
 # Read the tenant's registry entry into REG_* shell vars (lists -> csv).
-eval "$(python3 - "$SLUG" <<'PY'
-import sys, yaml, shlex
+REGISTRY_SETTINGS="$(python3 - "$SLUG" "${2:-}" <<'PY'
+import sys, yaml, shlex, runpy
 slug = sys.argv[1]
-with open("tenants/registry.yml") as f:
-    reg = yaml.safe_load(f)
+with open("tenants/registry.yml", "rb") as f:
+    raw = f.read()
+smoke_db = None
+if sys.argv[2] == "--smoke-lease":
+    lease = runpy.run_path("provisioning-smoke-lease.py")["verify_child_registry"](raw, provisioning=True)
+    smoke_db = lease["database"]
+reg = yaml.safe_load(raw)
 t = (reg.get("tenants") or {}).get(slug)
 if not t:
     print(f"echo 'ERROR: tenant {slug} not found in tenants/registry.yml'; exit 1")
@@ -85,15 +96,27 @@ for k in ("name", "status", "managed", "box", "domain", "domain_mode",
           "admin_email", "admin_email_env", "city", "template", "stripe_account", "payments_commission_bps",
           "payments_link_url",
           "mail_from", "partner_name", "partner_url", "partner_attribution"):
-    v = t.get(k, "")
+    v = smoke_db if smoke_db and k in ("db", "db_role") else t.get(k, "")
     if isinstance(v, list):
         v = ",".join(map(str, v))
     print(f"REG_{k.upper()}={shlex.quote(str(v))}")
 PY
-)"
+)" || exit 1
+eval "$REGISTRY_SETTINGS"
 
 [[ "$REG_MANAGED" == "scripts" ]] || { echo "ERROR: tenant '$SLUG' is managed:'$REG_MANAGED' — this script only touches managed:scripts tenants (ADR-006 protects tenant 1)" >&2; exit 1; }
 [[ "$REG_BOX" == "$BOX_ROLE" ]] || { echo "ERROR: tenant '$SLUG' belongs on box '$REG_BOX' but this box is '$BOX_ROLE'" >&2; exit 1; }
+tenant_compose=(docker compose)
+if [[ "${2:-}" == "--smoke-lease" ]]; then
+  if [[ -e "$TENANT_DIR/.env" || -L "$TENANT_DIR/.env" ]]; then
+    echo "ERROR: smoke already has a tenant environment" >&2
+    exit 1
+  fi
+  tenant_compose+=(--project-name "$REG_COMPOSE_PROJECT" -f "$TENANT_DIR/docker-compose.yml" --env-file "$TENANT_DIR/.env")
+elif [[ "$REG_DB" == rumi_ci_smoke_* || "$REG_DB_ROLE" == rumi_ci_smoke_* ]]; then
+  echo "ERROR: the reserved CI smoke database namespace requires the smoke controller" >&2
+  exit 1
+fi
 # Optional box-local bootstrap identity, resolved without sourcing .env or logging it.
 if [[ -n "$REG_ADMIN_EMAIL_ENV" ]]; then
   [[ -z "$REG_ADMIN_EMAIL" ]] || { echo "ERROR: choose admin_email or admin_email_env, never both" >&2; exit 1; }
@@ -980,18 +1003,41 @@ sed -e "s|__SLUG__|${SLUG}|g" \
 echo "==> Database (role + db on the shared postgres, idempotent)"
 PGUSER="$(grep '^POSTGRES_USER=' .env | cut -d= -f2- || true)"
 [[ -n "$PGUSER" ]] || { echo "ERROR: POSTGRES_USER not set in .env" >&2; exit 1; }
-psql_deploy() { $DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres "$@"; }
-if psql_deploy -tAc "SELECT 1 FROM pg_roles WHERE rolname='${REG_DB_ROLE}'" | grep -q 1; then
-  echo "   keep: role ${REG_DB_ROLE} exists"
+psql_deploy() {
+  $DEPLOY_COMPOSE exec -T postgres psql -X -v ON_ERROR_STOP=1 \
+    -v "database=$REG_DB" -v "role=$REG_DB_ROLE" -U "$PGUSER" -d postgres "$@"
+}
+if [[ "${2:-}" == "--smoke-lease" ]]; then
+  SMOKE_DB_PASSWORD="$TENANT_DB_PASSWORD" python3 ./provisioning-smoke-lease.py create-db "$SMOKE_LEASE_RUN" "$REG_DOMAIN"
 else
-  psql_deploy -c "CREATE ROLE ${REG_DB_ROLE} LOGIN PASSWORD '${TENANT_DB_PASSWORD}'"
-  echo "   created role ${REG_DB_ROLE}"
-fi
-if psql_deploy -tAc "SELECT 1 FROM pg_database WHERE datname='${REG_DB}'" | grep -q 1; then
-  echo "   keep: database ${REG_DB} exists"
-else
-  psql_deploy -c "CREATE DATABASE ${REG_DB} OWNER ${REG_DB_ROLE}"
-  echo "   created database ${REG_DB} (owner ${REG_DB_ROLE})"
+  if psql_deploy -tA <<'SQL' | grep -q 1
+SELECT 1 FROM pg_roles WHERE rolname = :'role';
+SQL
+  then
+    echo "   keep: role ${REG_DB_ROLE} exists"
+  else
+    if ! TENANT_DB_PASSWORD="$TENANT_DB_PASSWORD" $DEPLOY_COMPOSE exec -T --env TENANT_DB_PASSWORD postgres \
+      psql -X -v ON_ERROR_STOP=1 -v "role=$REG_DB_ROLE" -U "$PGUSER" -d postgres 2>/dev/null <<'SQL'
+\getenv role_password TENANT_DB_PASSWORD
+CREATE ROLE :"role" LOGIN PASSWORD :'role_password';
+SQL
+    then
+      echo "ERROR: could not create the tenant database role" >&2
+      exit 1
+    fi
+    echo "   created role ${REG_DB_ROLE}"
+  fi
+  if psql_deploy -tA <<'SQL' | grep -q 1
+SELECT 1 FROM pg_database WHERE datname = :'database';
+SQL
+  then
+    echo "   keep: database ${REG_DB} exists"
+  else
+    psql_deploy <<'SQL'
+CREATE DATABASE :"database" OWNER :"role";
+SQL
+    echo "   created database ${REG_DB} (owner ${REG_DB_ROLE})"
+  fi
 fi
 
 # Isolation, applied UNCONDITIONALLY so a re-provision repairs a database created
@@ -1014,12 +1060,14 @@ echo "==> Database access (grant the tenant's own role, then revoke PUBLIC's)"
 # changed yet — the other order can strand a role that is not the database owner.
 # Every tenant created here IS its database's owner (CREATE DATABASE … OWNER above),
 # which is exactly why the wrong order would have looked safe indefinitely.
-psql_deploy -c "GRANT CONNECT ON DATABASE ${REG_DB} TO ${REG_DB_ROLE}"
-psql_deploy -c "REVOKE CONNECT ON DATABASE ${REG_DB} FROM PUBLIC"
+psql_deploy <<'SQL'
+GRANT CONNECT ON DATABASE :"database" TO :"role";
+REVOKE CONNECT ON DATABASE :"database" FROM PUBLIC;
+SQL
 echo "   ${REG_DB}: CONNECT is now ${REG_DB_ROLE} (+ superusers) only"
 
 echo "==> Pull images (project tenant-${SLUG})"
-(cd "$TENANT_DIR" && docker compose pull)
+(cd "$TENANT_DIR" && "${tenant_compose[@]}" pull)
 
 echo "==> Fix file ownership for the backend container user"
 # Backend runs non-root; app-secrets.json must be group-readable by its gid and
@@ -1045,7 +1093,7 @@ echo "==> Up (project tenant-${SLUG})"
 # the marker as authoritative `done` — would then decline to complete it, forever.
 # `.chain-provisioned` is the pre-2026-08-01 name; clear it too or it outvotes us.
 rm -f "${TENANT_DIR}/.provisioned" "${TENANT_DIR}/.chain-provisioned"
-(cd "$TENANT_DIR" && docker compose up -d)
+(cd "$TENANT_DIR" && "${tenant_compose[@]}" up -d)
 
 echo "==> Wait for backend health (migrations + seed run on first boot)"
 for i in $(seq 1 60); do

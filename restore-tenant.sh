@@ -50,6 +50,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$SLUG" ]] || bk_die "usage: $0 <slug> [--from latest|archive:latest|<ref>] [--into <db> --force] [--list]"
 bk_slug_ok "$SLUG" || bk_die "slug must be lowercase [a-z0-9-], 2-31 chars"
+[[ "$INTO" != rumi_ci_smoke_* ]] || bk_die "the reserved CI smoke database namespace is never a restore target"
 
 [[ -f .env ]] || bk_die "box .env missing (run from /opt/rumi/deploy)"
 
