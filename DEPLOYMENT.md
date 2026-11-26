@@ -1138,8 +1138,12 @@ away is the founder copying two `gh workflow run` commands out of the PR body.
    | trigger provenance | asserted before the checkout: the upstream run must be **this repo's `develop`**. `workflow_run` is the classic confused-deputy trigger — it carries this repo's secrets against a ref someone else chose — and this job holds the box SSH key plus a cross-repo dispatch token. A fork cannot cause it today (the sync only triggers on a `develop` push), but that is an assumption about another file, so it fails closed rather than trusting it |
 
    Needs the repo secret **`FRONTEND_DISPATCH_TOKEN`** (fine-grained PAT, repo access
-   `piwas-21/restaurant-app-frontend` only, **Actions: read and write**, nothing else)
-   to dispatch the image build. Absent ⇒ the chain fails loudly and opens the issue
+   `piwas-21/restaurant-app-frontend` only, **Actions: read and write** and
+   **Contents: read**). The Actions grant dispatches and watches the build. The
+   Contents grant lets provisioning smoke resolve `main` to the exact build revision
+   while the repository is private. After changing the secret, run `token-check.yml`
+   and `provisioning-smoke.yml` from `develop` and confirm both succeed.
+   Absent ⇒ the chain fails loudly and opens the issue
    rather than going quietly green — the failure mode `PROVISION_GITHUB_TOKEN` taught
    us. Calendar its expiry alongside that one.
 5. **Provision by hand** — still supported and still the fallback:
@@ -1177,20 +1181,12 @@ bash .ssh/staging.sh 'cd /opt/rumi/deploy && ./deprovision-tenant.sh <slug> --dr
 Then flip the tenant's `status` in `tenants/registry.yml` in git — scripts
 never edit the registry.
 
-The same teardown runs from GitHub as a **`deprovision-tenant.yml` dispatch** (slug,
-a `confirm` that must re-type the slug, and a mode of `teardown` / `drop-db` /
-`purge`). That workflow 404'd from the Actions index for weeks and the reason turned
-out to be mundane: **GitHub registers `workflow_dispatch` workflows from the DEFAULT
-branch**, which here is `develop`, and the file had only ever been merged to `main`.
-It became dispatchable once `main` was back-merged into `develop`. If a workflow you
-just added will not dispatch, check which branch it is on before looking for anything
-subtler.
-
-`sync-registry-to-staging.yml` carries a duplicate `teardown` job from the period when
-the standalone one could not be dispatched. It now requires a `workflow_dispatch`
-event, so a routine registry push cannot reach it whatever `vars.TEARDOWN_*` still
-hold. Prefer the standalone workflow; the duplicate can go once a dispatch of it has
-been observed to work.
+For an Actions teardown on the staging box, dispatch `deprovision-tenant.yml`
+from `develop` and provide the slug, the same slug as `confirm`, and the mode
+(`teardown`, `drop-db`, or `purge`). Sync the registry before dispatching. The
+standalone workflow was verified in `teardown` mode against the retired `smoke`
+fixture, with the database-preserving path confirmed in its log.
+[Staging teardown run](https://github.com/piwas-21/restaurant-app-deploy/actions/runs/45724765818)
 
 **Layout on the box:** `/opt/rumi/tenants/<slug>/{.env,app-secrets.json,docker-compose.yml,uploads/}`
 (generated, never synced) · `caddy-tenants/<slug>.caddy` (generated, gitignored;
@@ -1228,6 +1224,21 @@ gated only if an operator flipped them (`demo` is the one such tenant).
 4. On success, `deploy.yml` fires automatically (`workflow_run`) and deploys
    `latest` for that repo's service. **No manual step.**
 
+### Releasing the deploy repository
+
+After merging the `develop` → `main` release PR, fetch both branches and check their trees.
+
+```bash
+git fetch origin main develop
+git diff --stat origin/develop origin/main
+git diff --name-only --diff-filter=A origin/develop origin/main
+```
+
+When both commands have empty output and `main` is ahead, open an ancestry-only
+back-merge PR to `develop`. Use a temporary branch at `origin/main` so it can be
+deleted safely after the merge gate preserves `main` as a parent. If either
+diff has output, review and reconcile the changes before back-merging.
+
 ### Tenants on moving tags (`refresh-tenant-images.sh`)
 
 A tenant pinned to a moving tag (the demo tenant rides `backend_tag: staging`)
@@ -1254,8 +1265,9 @@ then failed to roll kebabdilhan twice, including on a re-run. So the pull is ret
 times (linear backoff, `PULL_BACKOFF_BASE=10` by default and overridable from the shell),
 and then falls back to a plain `docker pull`: **`docker compose pull` re-resolves the
 manifest against the registry even when the tag is already local**, so it fails where a
-direct pull of the same image succeeds. The fallback returns success only when that direct
-pull worked — a tenant is never reported as rolled while still running the old image.
+direct pull of the same image succeeds. Both revision reporting and the fallback
+read `services.<name>.image` from Compose JSON. A missing image prevents the
+direct pull, and the service is rolled only after a successful pull.
 
 If it still cannot fetch, do it by hand and **confirm by image id, not by exit code**:
 
@@ -1723,7 +1735,11 @@ coordinator happened to open the Actions tab (#165).
 
 A watchdog *inside* Actions would have been killed by the same block. **A signal that only
 reports when its own reporter is alive is not a signal.** So the second trigger runs from
-the box's own crontab, on the box's own clock, needing nothing from GitHub:
+the box's own crontab, on the box's own clock, needing nothing from GitHub.
+Install these entries on the host serving `sofrapiwas.com` (currently the staging
+box), where `SOFRA_CRON_SECRET` is configured. The separate RUMI production box
+serves `rumirestaurant.ch`. If Sofra moves, transfer the entries with the control
+plane and verify a scheduled `200` in `/opt/rumi/cron-fallback.log`:
 
 ```cron
 # Redundant cron triggers (#165). Offset from the GitHub Actions schedule on purpose —
@@ -1797,6 +1813,8 @@ privilege-escalation path from the weaker box to the client box. Both repos are
 restic-encrypted with the password in `/root/.rumi-backup-env` (prod, mode 600);
 **escrow that password off-box** (owner's workspace-root `.env` + password
 manager) — after a prod loss the staging-held repo A is unreadable without it.
+On 2026-11-26 the workspace-root `.env` copy opened both repositories with a
+read-only snapshot listing. Repeat this check after each re-key.
 
 `/root/.rumi-backup-env` template (never in git):
 

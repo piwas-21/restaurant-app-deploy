@@ -83,10 +83,20 @@ fi
 PULL_BACKOFF_BASE="${PULL_BACKOFF_BASE:-10}"
 [[ "$PULL_BACKOFF_BASE" =~ ^[0-9]+$ ]] || { echo "ERROR: PULL_BACKOFF_BASE must be an integer (got '$PULL_BACKOFF_BASE')" >&2; exit 2; }
 
-# CALL IT AS A CONDITION (`if pull_service …`), never bare. That suppresses errexit through the
-# whole call, which is what stops the `image="$(… | head -1)"` assignment below from aborting the
-# entire script under `pipefail` when `docker compose config` exits non-zero — and what keeps one
-# tenant's failure from taking the rest of the loop with it.
+service_image() { # <dir> <svc> -> configured image for the named service
+  local dir="$1" svc="$2" config
+  config="$(cd "$dir" && docker compose config --format json "$svc" 2>/dev/null)" || return 1
+  python3 -c '
+import json, sys
+
+service = json.load(sys.stdin).get("services", {}).get(sys.argv[1], {})
+image = service.get("image")
+if not isinstance(image, str) or not image or image.startswith("-") or any(c.isspace() for c in image):
+    sys.exit(1)
+print(image)
+' "$svc" <<< "$config"
+}
+
 pull_service() { # <dir> <svc> -> 0 when the service's image is present AND current
   local dir="$1" svc="$2" try image
   for try in 1 2 3; do
@@ -99,8 +109,7 @@ pull_service() { # <dir> <svc> -> 0 when the service's image is present AND curr
   # ALREADY LOCAL, so it can fail where a plain `docker pull` of the same image succeeds — that is
   # precisely what happened on 2026-09-02. A direct pull that succeeds proves local == remote,
   # which is the only condition under which carrying on is honest.
-  image="$(cd "$dir" && docker compose config --images "$svc" 2>/dev/null | head -1)"
-  if [[ -z "$image" ]]; then
+  if ! image="$(service_image "$dir" "$svc")"; then
     echo "   could not resolve an image for ${svc} — giving up" >&2
     return 1
   fi
@@ -145,11 +154,6 @@ image_revision() { # <image-ref> -> revision label, empty when absent/unlabeled
   docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_ref" 2>/dev/null || true
 }
 
-service_image() { # <dir> <svc> -> first configured image ref, empty when unresolvable
-  local dir="$1" svc="$2"
-  (cd "$dir" && docker compose config --images "$svc" 2>/dev/null | head -1) || true
-}
-
 FAILED=""
 for SLUG in $SLUGS; do
   DIR="/opt/rumi/tenants/${SLUG}"
@@ -163,7 +167,7 @@ for SLUG in $SLUGS; do
   # The revision is read from the configured image ref before and after the pull
   # (#157). An empty result is not fatal — the refresh below still proceeds; it
   # just has no revision to show.
-  IMAGE="$(service_image "$DIR" "$SVC")"
+  IMAGE="$(service_image "$DIR" "$SVC" || true)"
   REV_BEFORE=""
   if [[ -n "$IMAGE" ]]; then
     REV_BEFORE="$(image_revision "$IMAGE")"
