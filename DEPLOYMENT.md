@@ -1153,8 +1153,11 @@ away is the founder copying two `gh workflow run` commands out of the PR body.
    The workflow uses REST version `2022-11-28` with boolean `return_run_details: true`.
    GitHub returns the run ID and URLs in the HTTP 200 response.
    Smoke verifies the running image's full source revision under the provisioning lock.
+   Its public guest checks request English explicitly and require a single 307 to
+   each exact same-origin locale route, then a direct 200 at that route. The health
+   API must return a direct 200 and identify the backend.
    After changing the secret, run `token-check.yml` and `provisioning-smoke.yml`
-   from `develop` while the frontend repository is private and confirm both succeed.
+   from `main` while both repositories are private and confirm both succeed.
    Absent ⇒ the chain fails loudly and opens the issue
    rather than going quietly green — the failure mode `PROVISION_GITHUB_TOKEN` taught
    us. Calendar its expiry alongside that one.
