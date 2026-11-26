@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
-from urllib.parse import urlunsplit
 
 import yaml
 
@@ -25,6 +24,8 @@ CI_DB_PREFIX = "rumi_ci_smoke_"
 TENANTS = Path("/opt/rumi/tenants")
 LEASE_DIRECTORY = ".provisioning-smoke"
 COMPOSE = ("docker", "compose", "-f", "docker-compose.prod.yml", "exec", "-T")
+IPV4_LOOPBACK = "127.0.0.1"
+CADDY_ROUTES_PATH = "/config/apps/http/servers"
 
 DATABASE_INVENTORY = """
 WITH fixture_db AS (SELECT oid, datdba FROM pg_database WHERE datname = :'database'),
@@ -74,6 +75,15 @@ class Refusal(Exception):
 
 def digest(value):
     return hashlib.sha256(value).hexdigest()
+
+
+def admin_port(address):
+    if not isinstance(address, str):
+        raise Refusal("Caddy admin configuration must name a loopback TCP listener.")
+    match = re.fullmatch(r"(?:localhost|127\.0\.0\.1):([1-9][0-9]{0,4})", address)
+    if match is None or int(match[1]) > 65535:
+        raise Refusal("Caddy admin configuration must name a loopback TCP listener.")
+    return match[1]
 
 
 def verify_child_registry(raw, provisioning, private=TENANTS / LEASE_DIRECTORY):
@@ -153,9 +163,9 @@ class SmokeBox:
                 raise Refusal("Another registry entry claims the smoke hostname.")
         return digest(raw)
 
-    def command(self, label, *args, sql=None, env=None):
+    def command(self, label, *args, stdin=None, env=None):
         result = subprocess.run(
-            args, cwd=self.deploy, input=sql, env=env, text=True, capture_output=True, check=False, timeout=30,
+            args, cwd=self.deploy, input=stdin, env=env, text=True, capture_output=True, check=False, timeout=30,
         )
         if result.returncode != 0:
             raise Refusal(f"Cannot verify {label} on the staging box.")
@@ -176,7 +186,7 @@ class SmokeBox:
         child_env = {**os.environ, "SMOKE_DB_PASSWORD": password} if password is not None else None
         return self.command(
             label, *COMPOSE, *exec_env, "postgres", "psql", "-X", "-qAt", "-U", settings["POSTGRES_USER"],
-            "-d", "postgres", "-v", "ON_ERROR_STOP=1", *options, sql=sql, env=child_env,
+            "-d", "postgres", "-v", "ON_ERROR_STOP=1", *options, stdin=sql, env=child_env,
         ).strip()
 
     def database_state(self, name=DB):
@@ -249,6 +259,33 @@ SELECT oid::text || ':' || datdba::text FROM pg_database WHERE datname = :'datab
             raise Refusal("The smoke quarantine could not be verified empty.")
         return 0
 
+    def caddy_servers(self):
+        compose = yaml.safe_load((self.deploy / "docker-compose.prod.yml").read_text())
+        published = compose["services"]["caddy"]["environment"].get("CADDY_ADMIN")
+        port = admin_port(published)
+        running = self.command(
+            "the Caddy admin listener", *COMPOSE, "caddy", "sh", "-c", 'printf %s "${CADDY_ADMIN-}"',
+        )
+        # Earlier staging containers leave Caddy's default implicit. The stated
+        # Compose value is that same default and does not require a recreate.
+        if running and admin_port(running) != port:
+            raise Refusal("Caddy's running admin listener differs from the deployment configuration.")
+        host = running or published
+        request = f"GET {CADDY_ROUTES_PATH} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        # A raw connection to container loopback cannot use a proxy or follow redirects.
+        response = self.command(
+            "the active Caddy routes", *COMPOSE, "caddy", "busybox", "nc", "-w", "10", IPV4_LOOPBACK, port,
+            stdin=request,
+        )
+        headers, separator, body = response.partition("\n\n")
+        status = headers.split("\n", 1)[0]
+        if not separator or not re.fullmatch(r"HTTP/1\.[01] 200(?: .*)?", status):
+            raise Refusal("Caddy did not return an HTTP success response for its active routes.")
+        servers = json.loads(body)
+        if not isinstance(servers, dict) or not servers:
+            raise Refusal("Caddy did not return its active HTTP servers.")
+        return servers
+
     def snapshot(self, database=DB):
         tenant = inspect_path(self.tenant, stat.S_ISDIR)
         compose = inspect_path(self.tenant / "docker-compose.yml", stat.S_ISREG)
@@ -259,11 +296,7 @@ SELECT oid::text || ':' || datdba::text FROM pg_database WHERE datname = :'datab
         for path in self.route.parent.glob("*.caddy"):
             if path != self.route and self.domain in path.read_text().lower():
                 raise Refusal("Another Caddy site file claims the smoke hostname.")
-        caddy_url = urlunsplit(("http", "127.0.0.1:2019", "/config/apps/http/servers", "", ""))
-        caddy = json.loads(self.command("the active Caddy routes", *COMPOSE, "caddy", "wget", "-qO-", caddy_url))
-        if not isinstance(caddy, dict) or not caddy:
-            raise Refusal("Caddy did not return its active HTTP servers.")
-        active_routes = sorted(active_host_routes(caddy, self.domain))
+        active_routes = sorted(active_host_routes(self.caddy_servers(), self.domain))
         if active_routes and not route:
             raise Refusal("Caddy has an active smoke route without its expected site file.")
         containers = []

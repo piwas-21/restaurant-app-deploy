@@ -32,6 +32,8 @@ class SmokeLeaseTests(unittest.TestCase):
         self.domain = "smoke." + "example.invalid"
         self.box = fixture.SmokeBox(deploy, tenants, self.domain)
         self.registry = deploy / "tenants" / "registry.yml"
+        self.compose = deploy / "docker-compose.prod.yml"
+        self.write_caddy_listener("localhost:2019")
         self.row = {
             "box": "staging", "managed": "scripts", "status": "retired",
             "domain": self.domain, "domain_mode": "subdomain", "db": "tenant_smoke", "db_role": "tenant_smoke",
@@ -40,6 +42,7 @@ class SmokeLeaseTests(unittest.TestCase):
         }
         self.write_registry()
         self.inventory = {
+            "the Caddy admin listener": "",
             "the active Caddy routes": '{"server":{"routes":[]}}',
             "Docker containers": "", "Docker volume labels": "", "Docker volume names": "",
             "a smoke volume identity": "created-at",
@@ -53,16 +56,21 @@ class SmokeLeaseTests(unittest.TestCase):
     def write_registry(self, **others):
         self.registry.write_text(yaml.safe_dump({"tenants": {"smoke": self.row, **others}}))
 
+    def write_caddy_listener(self, address):
+        self.compose.write_text(yaml.safe_dump({"services": {"caddy": {"environment": {"CADDY_ADMIN": address}}}}))
+
     def observe(self, name, *args, **kwargs):
         if name == "PostgreSQL custody":
             database = args[args.index("ON_ERROR_STOP=1") + 2].split("=", 1)[1]
             self.assertRegex(database, r"^(?:tenant_smoke|rumi_ci_smoke_[a-f0-9]{24})$")
             self.assertIn(f"role={database}", args)
-            self.assertIn("pg_shdepend", kwargs["sql"])
+            self.assertIn("pg_shdepend", kwargs["stdin"])
             return json.dumps(self.database)
         result = self.inventory[name]
         if isinstance(result, Exception):
             raise result
+        if name == "the active Caddy routes" and not result.startswith("HTTP/"):
+            return "HTTP/1.0 200 OK\nContent-Type: application/json\n\n" + result
         return result
 
     def mutate(self, run, registry, operation, *args):
@@ -150,6 +158,38 @@ class SmokeLeaseTests(unittest.TestCase):
                 fixture.SmokeBox.command(self.box, "Docker inventory", "docker", "ps")
         self.assertEqual(str(refusal.exception), "Cannot verify Docker inventory on the staging box.")
 
+    def test_implicit_default_and_confirmed_running_listener_use_only_loopback(self):
+        for configured, running, port in (("localhost:2019", "", "2019"), ("localhost:2020", "127.0.0.1:2020", "2020")):
+            with self.subTest(configured=configured), patch.dict(self.inventory, {"the Caddy admin listener": running}):
+                self.write_caddy_listener(configured)
+                self.assertIn("server", self.box.caddy_servers())
+                probe = self.box.command.call_args
+                self.assertEqual(probe.args[-7:], ("caddy", "busybox", "nc", "-w", "10", "127.0.0.1", port))
+                self.assertIn("GET /config/apps/http/servers HTTP/1.0\r\n", probe.kwargs["stdin"])
+                self.assertIn(f"Host: {running or configured}\r\n", probe.kwargs["stdin"])
+
+    def test_refuses_invalid_published_or_live_listeners_before_connecting(self):
+        for configured, running in (
+            (None, ""), ("localhost:65536", ""), ("0.0.0.0:2019", ""),
+            ("localhost:2019", "192.0.2.1:2019"), ("localhost:2019", "localhost:2020"),
+            ("localhost:2019", "localhost:2019/path"),
+        ):
+            with self.subTest(configured=configured, running=running):
+                self.box.command.reset_mock()
+                self.write_caddy_listener(configured)
+                with patch.dict(self.inventory, {"the Caddy admin listener": running}):
+                    with self.assertRaises(fixture.Refusal):
+                        self.box.caddy_servers()
+                self.assertNotIn("the active Caddy routes", [call.args[0] for call in self.box.command.call_args_list])
+
+    def test_route_redirect_is_refused_without_a_second_connection(self):
+        redirect = "HTTP/1.1 302 Found\nLocation: /elsewhere\n\n"
+        with patch.dict(self.inventory, {"the active Caddy routes": redirect}):
+            with self.assertRaisesRegex(fixture.Refusal, "HTTP success"):
+                self.box.caddy_servers()
+        self.assertEqual([call.args[0] for call in self.box.command.call_args_list],
+                         ["the Caddy admin listener", "the active Caddy routes"])
+
     def test_invalid_live_ownership_and_registry_drift_leave_the_lease(self):
         self.assertEqual(self.box.execute("provision", "5-1"), 0)
         self.database["owner"] = "999"
@@ -214,10 +254,10 @@ class SmokeLeaseTests(unittest.TestCase):
         self.assertIn("--env", role.args)
         self.assertIn("SMOKE_DB_PASSWORD", role.args)
         self.assertEqual(role.kwargs["env"]["SMOKE_DB_PASSWORD"], password)
-        self.assertIn(r"\getenv role_password SMOKE_DB_PASSWORD", role.kwargs["sql"])
-        self.assertIn("PASSWORD :'role_password'", role.kwargs["sql"])
+        self.assertIn(r"\getenv role_password SMOKE_DB_PASSWORD", role.kwargs["stdin"])
+        self.assertIn("PASSWORD :'role_password'", role.kwargs["stdin"])
         for command in (probe, role, database):
-            self.assertNotIn(password, " ".join(command.args) + command.kwargs["sql"])
+            self.assertNotIn(password, " ".join(command.args) + command.kwargs["stdin"])
         self.assertIsNone(probe.kwargs["env"])
         self.assertIsNone(database.kwargs["env"])
 

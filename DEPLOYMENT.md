@@ -1929,6 +1929,9 @@ Release and sync the controller and both lifecycle scripts before dispatching sm
 custody is refused, inspect the lease and private diagnostics under
 `/opt/rumi/tenants/.provisioning-smoke` on the staging box before any manual recovery.
 The lease records the temporary quarantine name if PostgreSQL cleanup is interrupted.
+The route check uses the loopback `CADDY_ADMIN` listener declared in Compose. It checks that
+the running Caddy container matches when the setting is explicit. The existing Caddy default
+uses the same listener, so applying this change does not require a container recreate.
 
 Pre-2026-08-21 teardowns left a bare dump in `/opt/rumi/tenant-backups/`. Those files are
 still there and still valid; nothing deletes them.
