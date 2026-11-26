@@ -54,8 +54,9 @@ class SmokeLeaseTests(unittest.TestCase):
 
     def observe(self, name, *args, **kwargs):
         if name == "PostgreSQL custody":
-            self.assertIn("database=tenant_smoke", args)
-            self.assertIn("role=tenant_smoke", args)
+            database = args[args.index("ON_ERROR_STOP=1") + 2].split("=", 1)[1]
+            self.assertRegex(database, r"^(?:tenant_smoke|rumi_ci_smoke_[a-f0-9]{24})$")
+            self.assertIn(f"role={database}", args)
             self.assertIn("pg_shdepend", kwargs["sql"])
             return json.dumps(self.database)
         result = self.inventory[name]
@@ -68,7 +69,7 @@ class SmokeLeaseTests(unittest.TestCase):
         self.assertEqual(registry, self.box.registry_digest())
         self.assertIn("--smoke-lease", args)
         if operation == "provision":
-            self.box.tenant.mkdir()
+            self.assertTrue(self.box.tenant.is_dir())
             (self.box.tenant / "docker-compose.yml").write_text("name: tenant-smoke\n")
             self.box.route.write_text("# synthetic route\n")
             self.inventory["the active Caddy routes"] = json.dumps(
@@ -78,6 +79,9 @@ class SmokeLeaseTests(unittest.TestCase):
             for key in ("Docker volume labels", "Docker volume names"):
                 self.inventory[key] = "tenant-smoke_redisdata\n"
             self.database.update(database="456", owner="789", role="789")
+            lease = json.loads(self.box.lease.read_text())
+            lease["created"] = {"database": "456", "role": "789"}
+            self.box.save(lease)
         else:
             self.box.route.unlink()
             (self.box.tenant / "docker-compose.yml").unlink()
@@ -171,6 +175,9 @@ class SmokeLeaseTests(unittest.TestCase):
             rc = self.mutate(*args)
             if args[2] == "provision":
                 self.database.update(database=None, owner=None)
+                lease = json.loads(self.box.lease.read_text())
+                lease["created"]["database"] = None
+                self.box.save(lease)
                 return 7
             return rc
 
@@ -179,6 +186,18 @@ class SmokeLeaseTests(unittest.TestCase):
         self.assertTrue(self.box.lease.exists())
         self.assertEqual(self.box.execute("teardown", "5-1"), 0)
         self.assertFalse(self.box.lease.exists())
+
+    def test_database_not_recorded_by_the_create_path_is_never_adopted(self):
+        def unseen_create(*args):
+            self.database.update(database="456", owner="789", role="789")
+            return 1
+
+        self.box.operate.side_effect = unseen_create
+        with self.assertRaisesRegex(fixture.Refusal, "do not match the recorded creates"):
+            self.box.execute("provision", "5-1")
+        with self.assertRaisesRegex(fixture.Refusal, "does not own a complete"):
+            self.box.execute("teardown", "5-1")
+        self.assertEqual(self.box.operate.call_count, 1)
 
     def test_lifecycle_requires_the_same_registry_and_held_lease(self):
         raw = self.registry.read_bytes()

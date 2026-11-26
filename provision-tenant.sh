@@ -81,8 +81,10 @@ import sys, yaml, shlex, runpy
 slug = sys.argv[1]
 with open("tenants/registry.yml", "rb") as f:
     raw = f.read()
+smoke_db = None
 if sys.argv[2] == "--smoke-lease":
-    runpy.run_path("provisioning-smoke-lease.py")["verify_child_registry"](raw, provisioning=True)
+    lease = runpy.run_path("provisioning-smoke-lease.py")["verify_child_registry"](raw, provisioning=True)
+    smoke_db = lease["database"]
 reg = yaml.safe_load(raw)
 t = (reg.get("tenants") or {}).get(slug)
 if not t:
@@ -94,7 +96,7 @@ for k in ("name", "status", "managed", "box", "domain", "domain_mode",
           "admin_email", "admin_email_env", "city", "template", "stripe_account", "payments_commission_bps",
           "payments_link_url",
           "mail_from", "partner_name", "partner_url", "partner_attribution"):
-    v = t.get(k, "")
+    v = smoke_db if smoke_db and k in ("db", "db_role") else t.get(k, "")
     if isinstance(v, list):
         v = ",".join(map(str, v))
     print(f"REG_{k.upper()}={shlex.quote(str(v))}")
@@ -104,6 +106,17 @@ eval "$REGISTRY_SETTINGS"
 
 [[ "$REG_MANAGED" == "scripts" ]] || { echo "ERROR: tenant '$SLUG' is managed:'$REG_MANAGED' — this script only touches managed:scripts tenants (ADR-006 protects tenant 1)" >&2; exit 1; }
 [[ "$REG_BOX" == "$BOX_ROLE" ]] || { echo "ERROR: tenant '$SLUG' belongs on box '$REG_BOX' but this box is '$BOX_ROLE'" >&2; exit 1; }
+tenant_compose=(docker compose)
+if [[ "${2:-}" == "--smoke-lease" ]]; then
+  if [[ -e "$TENANT_DIR/.env" || -L "$TENANT_DIR/.env" ]]; then
+    echo "ERROR: smoke already has a tenant environment" >&2
+    exit 1
+  fi
+  tenant_compose+=(--project-name "$REG_COMPOSE_PROJECT" -f "$TENANT_DIR/docker-compose.yml" --env-file "$TENANT_DIR/.env")
+elif [[ "$REG_DB" == rumi_ci_smoke_* || "$REG_DB_ROLE" == rumi_ci_smoke_* ]]; then
+  echo "ERROR: the reserved CI smoke database namespace requires the smoke controller" >&2
+  exit 1
+fi
 # Optional box-local bootstrap identity, resolved without sourcing .env or logging it.
 if [[ -n "$REG_ADMIN_EMAIL_ENV" ]]; then
   [[ -z "$REG_ADMIN_EMAIL" ]] || { echo "ERROR: choose admin_email or admin_email_env, never both" >&2; exit 1; }
@@ -991,17 +1004,21 @@ echo "==> Database (role + db on the shared postgres, idempotent)"
 PGUSER="$(grep '^POSTGRES_USER=' .env | cut -d= -f2- || true)"
 [[ -n "$PGUSER" ]] || { echo "ERROR: POSTGRES_USER not set in .env" >&2; exit 1; }
 psql_deploy() { $DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres "$@"; }
-if psql_deploy -tAc "SELECT 1 FROM pg_roles WHERE rolname='${REG_DB_ROLE}'" | grep -q 1; then
-  echo "   keep: role ${REG_DB_ROLE} exists"
+if [[ "${2:-}" == "--smoke-lease" ]]; then
+  SMOKE_DB_PASSWORD="$TENANT_DB_PASSWORD" python3 ./provisioning-smoke-lease.py create-db "$SMOKE_LEASE_RUN" "$REG_DOMAIN"
 else
-  psql_deploy -c "CREATE ROLE ${REG_DB_ROLE} LOGIN PASSWORD '${TENANT_DB_PASSWORD}'"
-  echo "   created role ${REG_DB_ROLE}"
-fi
-if psql_deploy -tAc "SELECT 1 FROM pg_database WHERE datname='${REG_DB}'" | grep -q 1; then
-  echo "   keep: database ${REG_DB} exists"
-else
-  psql_deploy -c "CREATE DATABASE ${REG_DB} OWNER ${REG_DB_ROLE}"
-  echo "   created database ${REG_DB} (owner ${REG_DB_ROLE})"
+  if psql_deploy -tAc "SELECT 1 FROM pg_roles WHERE rolname='${REG_DB_ROLE}'" | grep -q 1; then
+    echo "   keep: role ${REG_DB_ROLE} exists"
+  else
+    psql_deploy -c "CREATE ROLE ${REG_DB_ROLE} LOGIN PASSWORD '${TENANT_DB_PASSWORD}'"
+    echo "   created role ${REG_DB_ROLE}"
+  fi
+  if psql_deploy -tAc "SELECT 1 FROM pg_database WHERE datname='${REG_DB}'" | grep -q 1; then
+    echo "   keep: database ${REG_DB} exists"
+  else
+    psql_deploy -c "CREATE DATABASE ${REG_DB} OWNER ${REG_DB_ROLE}"
+    echo "   created database ${REG_DB} (owner ${REG_DB_ROLE})"
+  fi
 fi
 
 # Isolation, applied UNCONDITIONALLY so a re-provision repairs a database created
@@ -1029,7 +1046,7 @@ psql_deploy -c "REVOKE CONNECT ON DATABASE ${REG_DB} FROM PUBLIC"
 echo "   ${REG_DB}: CONNECT is now ${REG_DB_ROLE} (+ superusers) only"
 
 echo "==> Pull images (project tenant-${SLUG})"
-(cd "$TENANT_DIR" && docker compose pull)
+(cd "$TENANT_DIR" && "${tenant_compose[@]}" pull)
 
 echo "==> Fix file ownership for the backend container user"
 # Backend runs non-root; app-secrets.json must be group-readable by its gid and
@@ -1055,7 +1072,7 @@ echo "==> Up (project tenant-${SLUG})"
 # the marker as authoritative `done` — would then decline to complete it, forever.
 # `.chain-provisioned` is the pre-2026-08-01 name; clear it too or it outvotes us.
 rm -f "${TENANT_DIR}/.provisioned" "${TENANT_DIR}/.chain-provisioned"
-(cd "$TENANT_DIR" && docker compose up -d)
+(cd "$TENANT_DIR" && "${tenant_compose[@]}" up -d)
 
 echo "==> Wait for backend health (migrations + seed run on first boot)"
 for i in $(seq 1 60); do

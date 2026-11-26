@@ -44,6 +44,9 @@ if $NO_ARCHIVE || $SMOKE_LEASE; then
     echo "ERROR: archive bypass requires the staging smoke lease" >&2
     exit 2
   fi
+elif [[ "$SLUG" == smoke ]]; then
+  echo "ERROR: smoke fixture teardown must use its staging lease controller" >&2
+  exit 2
 fi
 
 REGISTRY="tenants/registry.yml"
@@ -61,15 +64,18 @@ import sys, yaml, shlex, runpy
 slug = sys.argv[1]
 with open("tenants/registry.yml", "rb") as f:
     raw = f.read()
+smoke_db = None
 if sys.argv[2] == "true":
-    runpy.run_path("provisioning-smoke-lease.py")["verify_child_registry"](raw, provisioning=False)
+    lease = runpy.run_path("provisioning-smoke-lease.py")["verify_child_registry"](raw, provisioning=False)
+    smoke_db = lease["database"]
 reg = yaml.safe_load(raw)
 t = (reg.get("tenants") or {}).get(slug)
 if not t:
     print(f"echo 'ERROR: tenant {slug} not found in tenants/registry.yml'; exit 1")
     sys.exit(0)
-for k in ("managed", "box", "db", "db_role", "compose_project"):
-    print(f"REG_{k.upper()}={shlex.quote(str(t.get(k, '')))}")
+for k in ("managed", "box", "db", "db_role", "compose_project", "domain"):
+    value = smoke_db if smoke_db and k in ("db", "db_role") else t.get(k, "")
+    print(f"REG_{k.upper()}={shlex.quote(str(value))}")
 PY
 )" || exit 1
 eval "$REGISTRY_SETTINGS"
@@ -77,7 +83,10 @@ eval "$REGISTRY_SETTINGS"
 [[ "$REG_BOX" == "$BOX_ROLE" ]] || { echo "ERROR: tenant '$SLUG' belongs on box '$REG_BOX', this box is '$BOX_ROLE'" >&2; exit 1; }
 tenant_compose=(docker compose)
 if $SMOKE_LEASE; then
-  tenant_compose+=(--project-name "$REG_COMPOSE_PROJECT")
+  tenant_compose+=(--project-name "$REG_COMPOSE_PROJECT" -f "$TENANT_DIR/docker-compose.yml" --env-file "$TENANT_DIR/.env")
+elif [[ "$REG_DB" == rumi_ci_smoke_* || "$REG_DB_ROLE" == rumi_ci_smoke_* ]]; then
+  echo "ERROR: the reserved CI smoke database namespace requires the smoke controller" >&2
+  exit 1
 fi
 
 echo "==> Remove Caddy site block (stops public traffic)"
@@ -94,7 +103,10 @@ fi
 
 echo "==> Stop tenant containers"
 if [[ -f "$TENANT_DIR/docker-compose.yml" ]]; then
-  if $PURGE; then
+  if $SMOKE_LEASE; then
+    (cd "$TENANT_DIR" && "${tenant_compose[@]}" down --volumes)
+    echo "   leased services and volumes removed"
+  elif $PURGE; then
     (cd "$TENANT_DIR" && "${tenant_compose[@]}" down --volumes --remove-orphans)
     echo "   down + volumes removed"
   else
@@ -131,7 +143,9 @@ elif $DROP_DB || $PURGE; then
   ARCHIVE_REF="$(printf '%s\n' "$ARCHIVE_OUT" | grep '^ref=' | tail -1 | cut -d= -f2-)"
 fi
 
-if $DROP_DB; then
+if $SMOKE_LEASE; then
+  python3 ./provisioning-smoke-lease.py drop-db "$SMOKE_LEASE_RUN" "$REG_DOMAIN"
+elif $DROP_DB; then
   echo "==> Drop database ${REG_DB} (role ${REG_DB_ROLE})"
   PGUSER="$(grep '^POSTGRES_USER=' .env | cut -d= -f2- || true)"
   [[ -n "$PGUSER" ]] || { echo "ERROR: POSTGRES_USER not set in .env" >&2; exit 1; }
@@ -153,10 +167,6 @@ if $DROP_DB; then
   elif [[ "$db_exists" != f ]]; then
     echo "ERROR: could not determine whether the tenant database exists" >&2
     exit 1
-  elif $SMOKE_LEASE; then
-    # A failed provision can create the leased role before inserting its database.
-    $DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres \
-      -c "DROP ROLE IF EXISTS ${REG_DB_ROLE}"
   else
     echo "   skip: database ${REG_DB} does not exist"
   fi

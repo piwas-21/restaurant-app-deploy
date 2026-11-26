@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -20,6 +21,7 @@ SLUG = "smoke"
 PROJECT = "tenant-smoke"
 DB = "tenant_smoke"
 ROLE = DB
+CI_DB_PREFIX = "rumi_ci_smoke_"
 TENANTS = Path("/opt/rumi/tenants")
 LEASE_DIRECTORY = ".provisioning-smoke"
 COMPOSE = ("docker", "compose", "-f", "docker-compose.prod.yml", "exec", "-T")
@@ -47,6 +49,24 @@ SELECT json_build_object(
 );
 """
 
+DROP_OWNED_DATABASE = """
+BEGIN;
+ALTER DATABASE :"database" RENAME TO :"quarantine";
+SELECT 1 / (EXISTS (SELECT FROM pg_database WHERE datname = :'quarantine'
+    AND oid = :'database_oid'::oid AND datdba = :'role_oid'::oid))::int;
+COMMIT;
+DROP DATABASE :"quarantine";
+"""
+
+DROP_OWNED_ROLE = """
+BEGIN;
+ALTER ROLE :"role" RENAME TO :"quarantine";
+SELECT 1 / (EXISTS (SELECT FROM pg_roles WHERE rolname = :'quarantine'
+    AND oid = :'role_oid'::oid))::int;
+DROP ROLE :"quarantine";
+COMMIT;
+"""
+
 
 class Refusal(Exception):
     """An operator-safe custody failure."""
@@ -70,8 +90,10 @@ def verify_child_registry(raw, provisioning, private=TENANTS / LEASE_DIRECTORY):
         if (lease["run"] != os.environ["SMOKE_LEASE_RUN"]
                 or lease["registry"] != os.environ["SMOKE_REGISTRY_SHA"]
                 or lease["registry"] != digest(raw)
+                or not re.fullmatch(CI_DB_PREFIX + r"[a-f0-9]{24}", lease["database"])
                 or (lease["state"] is None) != provisioning):
             raise Refusal("Smoke registry or lease identity changed before the operation.")
+        return lease
     except (Refusal, OSError, ValueError, TypeError, KeyError):
         raise SystemExit("ERROR: no matching locked smoke lease for this registry and operation.") from None
 
@@ -137,7 +159,7 @@ class SmokeBox:
             raise Refusal(f"Cannot verify {label} on the staging box.")
         return result.stdout
 
-    def database_state(self):
+    def postgres(self, label, sql, **variables):
         settings = {}
         for line in (self.deploy / ".env").read_text().splitlines():
             key, sep, value = line.partition("=")
@@ -147,19 +169,85 @@ class SmokeBox:
                 settings[key] = value
         if settings.get("BOX_ROLE") != "staging" or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", settings.get("POSTGRES_USER", "")):
             raise Refusal("Staging PostgreSQL identity cannot be verified.")
-        state = json.loads(self.command(
-            "PostgreSQL custody", *COMPOSE, "postgres", "psql", "-X", "-At", "-U", settings["POSTGRES_USER"],
-            "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-v", f"database={DB}", "-v", f"role={ROLE}", sql=DATABASE_INVENTORY,
-        ))
+        options = [part for key, value in variables.items() for part in ("-v", f"{key}={value}")]
+        return self.command(
+            label, *COMPOSE, "postgres", "psql", "-X", "-qAt", "-U", settings["POSTGRES_USER"],
+            "-d", "postgres", "-v", "ON_ERROR_STOP=1", *options, sql=sql,
+        ).strip()
+
+    def database_state(self, name=DB):
+        state = json.loads(self.postgres("PostgreSQL custody", DATABASE_INVENTORY, database=name, role=name))
         if not re.fullmatch(r"[0-9]+", state["cluster"]) or state["foreign_role_use"] is not False:
             raise Refusal("The PostgreSQL role has unexpected privileges or ownership.")
         if state["database"] is not None and (state["role"] is None or state["owner"] != state["role"]):
             raise Refusal("The smoke database is not owned by its expected role.")
         return state
 
-    def snapshot(self):
+    @staticmethod
+    def require_created_database(lease, state):
+        if state["cluster"] != lease["cluster"] or any(
+            state[field] != lease["created"][field] for field in ("database", "role")
+        ):
+            raise Refusal("PostgreSQL resource identities do not match the recorded creates.")
+
+    def child_lease(self, *, provisioning):
+        raw = (self.deploy / "tenants" / "registry.yml").read_bytes()
+        return verify_child_registry(raw, provisioning, self.private)
+
+    def create_database(self, password):
+        if not re.fullmatch(r"[a-zA-Z0-9]{32}", password):
+            raise Refusal("The smoke database password has an invalid generated format.")
+        lease = self.child_lease(provisioning=True)
+        database = lease["database"]
+        self.require_created_database(lease, self.database_state(database))
+        role_oid = self.postgres("exclusive smoke role creation", f"""
+BEGIN;
+CREATE ROLE :"role" LOGIN PASSWORD '{password}';
+SELECT oid::text FROM pg_roles WHERE rolname = :'role';
+COMMIT;
+""", role=database)
+        if not re.fullmatch(r"[1-9][0-9]*", role_oid):
+            raise Refusal("PostgreSQL did not identify the role just created.")
+        lease["created"]["role"] = role_oid
+        self.save(lease)
+        result = self.postgres("exclusive smoke database creation", """
+CREATE DATABASE :"database" OWNER :"role";
+SELECT oid::text || ':' || datdba::text FROM pg_database WHERE datname = :'database';
+""", database=database, role=database)
+        database_oid, sep, owner_oid = result.partition(":")
+        if not re.fullmatch(r"[1-9][0-9]*", database_oid) or not sep or owner_oid != role_oid:
+            raise Refusal("PostgreSQL did not identify the database just created under its new role.")
+        lease["created"]["database"] = database_oid
+        self.save(lease)
+        print("Recorded exclusively created PostgreSQL identities.")
+        return 0
+
+    def drop_database(self):
+        lease = self.child_lease(provisioning=False)
+        database = lease["database"]
+        state = self.database_state(database)
+        self.require_created_database(lease, state)
+        quarantine = CI_DB_PREFIX + secrets.token_hex(12)
+        lease["quarantine"] = quarantine
+        self.save(lease)
+        # RENAME and OID verification share a transaction. DROP DATABASE must
+        # run outside it, using the new private name only after a verified move.
+        if state["database"]:
+            self.postgres("removal of the verified smoke database", DROP_OWNED_DATABASE,
+                          database=database, quarantine=quarantine,
+                          database_oid=state["database"], role_oid=state["role"])
+        if state["role"]:
+            self.postgres("removal of the verified smoke role", DROP_OWNED_ROLE,
+                          role=database, quarantine=quarantine, role_oid=state["role"])
+        empty = self.database_state(quarantine)
+        if empty["cluster"] != lease["cluster"] or empty["database"] or empty["role"]:
+            raise Refusal("The smoke quarantine could not be verified empty.")
+        return 0
+
+    def snapshot(self, database=DB):
         tenant = inspect_path(self.tenant, stat.S_ISDIR)
         compose = inspect_path(self.tenant / "docker-compose.yml", stat.S_ISREG)
+        env = inspect_path(self.tenant / ".env", stat.S_ISREG)
         route = inspect_path(self.route, stat.S_ISREG)
         if not self.route.parent.is_dir():
             raise Refusal("The staging route directory is missing.")
@@ -202,15 +290,16 @@ class SmokeBox:
         if any(not created for created in volume_ids.values()):
             raise Refusal("Docker did not provide a smoke volume creation identity.")
         return {
-            "database": self.database_state(), "tenant": tenant, "containers": sorted(containers), "volumes": volume_ids,
+            "database": self.database_state(database), "tenant": tenant, "containers": sorted(containers), "volumes": volume_ids,
             "route": [*route, digest(self.route.read_bytes())] if route else None,
             "active_routes": active_routes,
             "compose": [*compose, digest((self.tenant / "docker-compose.yml").read_bytes())] if compose else None,
+            "env": [*env, digest((self.tenant / ".env").read_bytes())] if env else None,
         }
 
     @staticmethod
     def require_empty(state):
-        if any(state[key] for key in ("tenant", "compose", "route", "active_routes", "containers", "volumes")):
+        if any(state[key] for key in ("tenant", "compose", "env", "route", "active_routes", "containers", "volumes")):
             raise Refusal("Smoke has an existing directory, route, container or volume.")
         if state["database"]["database"] is not None or state["database"]["role"] is not None:
             raise Refusal("Smoke has an existing database or role.")
@@ -245,14 +334,26 @@ class SmokeBox:
         registry = self.registry_digest()
         initial = self.snapshot()
         self.require_empty(initial)
-        self.save({"run": run, "registry": registry, "state": None})
+        database = CI_DB_PREFIX + secrets.token_hex(12)
+        database_state = self.database_state(database)
+        if database_state != initial["database"]:
+            raise Refusal("The per-run PostgreSQL identity is not empty in the verified cluster.")
+        self.tenant.mkdir()
+        tenant_identity = inspect_path(self.tenant, stat.S_ISDIR)
+        self.save({
+            "run": run, "registry": registry, "database": database, "cluster": database_state["cluster"],
+            "created": {"database": None, "role": None}, "state": None,
+        })
         result = self.operate(run, registry, "provision", "./provision-tenant.sh", SLUG, "--smoke-lease")
         if self.registry_digest() != registry:
             raise Refusal("The registry changed during smoke provisioning. The lease was retained.")
-        state = self.snapshot()
-        if state["database"]["cluster"] != initial["database"]["cluster"]:
-            raise Refusal("The PostgreSQL cluster changed during smoke provisioning.")
-        self.save({"run": run, "registry": registry, "state": state})
+        lease = json.loads(self.lease.read_text())
+        state = self.snapshot(database)
+        self.require_created_database(lease, state["database"])
+        if state["tenant"] != tenant_identity:
+            raise Refusal("The smoke directory identity changed during provisioning.")
+        lease["state"] = state
+        self.save(lease)
         return result
 
     def teardown(self, run):
@@ -263,7 +364,7 @@ class SmokeBox:
         if lease["run"] != run or lease["state"] is None:
             raise Refusal("This run does not own a complete smoke lease.")
         registry = self.registry_digest()
-        if registry != lease["registry"] or self.snapshot() != lease["state"]:
+        if registry != lease["registry"] or self.snapshot(lease["database"]) != lease["state"]:
             raise Refusal("Smoke registry or resource custody changed. The lease was retained.")
         result = self.operate(
             run, registry, "teardown",
@@ -271,7 +372,7 @@ class SmokeBox:
         )
         if result != 0:
             return result
-        self.require_empty(self.snapshot())
+        self.require_empty(self.snapshot(lease["database"]))
         self.lease.unlink()
         print("Smoke teardown verified all resources absent.")
         return 0
@@ -290,11 +391,16 @@ class SmokeBox:
 if __name__ == "__main__":
     try:
         operation, run, domain = sys.argv[1:]
-        if operation not in {"provision", "teardown"} or not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run):
+        if operation not in {"provision", "teardown", "create-db", "drop-db"} or not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run):
             raise Refusal("Invalid smoke operation or workflow attempt.")
         if not re.fullmatch(r"smoke(?:\.[a-z0-9][a-z0-9-]*){2,}", domain):
             raise Refusal("Invalid smoke hostname.")
         box = SmokeBox(Path(__file__).resolve().parent, TENANTS, domain)
+        if operation in {"create-db", "drop-db"}:
+            if run != os.environ.get("SMOKE_LEASE_RUN"):
+                raise Refusal("The PostgreSQL operation does not identify this lease.")
+            sys.exit(box.create_database(os.environ.get("SMOKE_DB_PASSWORD", "")) if operation == "create-db"
+                     else box.drop_database())
         sys.exit(box.execute(operation, run))
     except Refusal as failure:
         sys.exit(f"Smoke custody refused: {failure}")

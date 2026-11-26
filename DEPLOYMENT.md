@@ -1920,11 +1920,15 @@ the single `pg_dump` it always took is the seed of the archive rather than a lon
 `/opt/rumi/tenant-backups/`, and the tenant's uploads go with it. It refuses to drop a
 database it did not just archive. `--no-archive` exists for the `smoke` fixture only — a
 robot torn down 52 times a year must not file 52 archives of synthetic data next to real
-customers'. The smoke workflow invokes the staging controller, which requires its own
-run-attempt lease, an unchanged registry and matching resource identities before teardown.
+customers'. The smoke workflow invokes the staging controller. It creates a fresh database
+and role in the reserved `rumi_ci_smoke_` namespace for each run attempt, records the
+created PostgreSQL identities, and checks them again immediately before removal.
+Teardown also checks its own lease, unchanged registry, and matching files and Docker
+resources. The ordinary provision, teardown and restore paths reserve this namespace for CI.
 Release and sync the controller and both lifecycle scripts before dispatching smoke. If
 custody is refused, inspect the lease and private diagnostics under
 `/opt/rumi/tenants/.provisioning-smoke` on the staging box before any manual recovery.
+The lease records the temporary quarantine name if PostgreSQL cleanup is interrupted.
 
 Pre-2026-08-21 teardowns left a bare dump in `/opt/rumi/tenant-backups/`. Those files are
 still there and still valid; nothing deletes them.
