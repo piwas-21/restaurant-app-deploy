@@ -29,11 +29,10 @@ run-name: provisioning-smoke ${{ github.event_name }}
 # SAFETY, in order of how badly each would go wrong:
 #   1. The slug is HARD-CODED. There is no input, so there is no untrusted-slug class and
 #      no way to point this at a real tenant.
-#   2. It refuses to run unless the on-box registry entry still says `status: retired`.
-#      If someone flips it to `provisioning` the chain owns the slug, and two things
-#      provisioning the same tenant is how you get a half-built one.
-#   3. Teardown is `if: always()`. A failed check must not leave a tenant running, and
-#      `--purge` is what makes the slug re-runnable next week.
+#   2. The on-box lease controller requires the exact retired registry entry and
+#      proves the fixture's database, role, routes, directory and Docker resources are absent.
+#   3. Teardown after any attempted provision requires this run's lease and the
+#      same registry and resource ownership observed after provisioning.
 #   4. Concurrency group is SHARED with provision-tenant.yml and the chain, so this can
 #      never touch the box's Caddy/compose while a real provision is in flight. It is held
 #      by the `smoke` JOB only — the image build deliberately runs outside it, because
@@ -74,9 +73,9 @@ env:
   # MODULES does — and it is asserted against the container env rather than an endpoint,
   # because nothing serves this one over HTTP (GAP-2 S9).
   LANGUAGES: en
-  EXPECTED_STATUS: retired
   FRONTEND_REPO: piwas-21/restaurant-app-frontend
   FRONTEND_REF: main
+  PROBE_WAIT_SECS: "120"
   BUILD_WAIT_SECS: "1200"
 
 jobs:
@@ -105,24 +104,22 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 30
+    outputs:
+      frontend_sha: ${{ steps.decide.outputs.sha }}
     steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
       - name: Decide whether the tenant image needs rebuilding
         id: decide
         env:
           FRONTEND_DISPATCH_TOKEN: ${{ secrets.FRONTEND_DISPATCH_TOKEN }}
         run: |
           set -euo pipefail
-          if ! sha="$(GH_TOKEN="$FRONTEND_DISPATCH_TOKEN" gh api \
-                  "repos/${FRONTEND_REPO}/commits/${FRONTEND_REF}" --jq .sha)"; then
-            echo "::error::Cannot read the frontend build revision. Check FRONTEND_DISPATCH_TOKEN for Contents: read on ${FRONTEND_REPO} (see DEPLOYMENT.md)."
-            exit 1
-          fi
-          if [[ ! "$sha" =~ ^[a-f0-9]{40}$ ]]; then
-            echo "::error::GitHub returned no valid revision for ${FRONTEND_REPO}@${FRONTEND_REF}."
-            exit 1
-          fi
+          sha="$(bash ./frontend-actions-run.sh token-probe.yml "$PROBE_WAIT_SECS")"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "${FRONTEND_REPO}@${FRONTEND_REF} is at $sha"
+          echo "The frontend probe pinned ${FRONTEND_REPO}@${FRONTEND_REF} to $sha"
 
           # First week of the month: rebuild regardless, so "the tenant image still
           # builds" is re-proved at least monthly even if the frontend is quiet.
@@ -145,51 +142,26 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .smoke-image-marker
-          key: tenant-smoke-image-${{ steps.decide.outputs.sha }}
+          key: tenant-smoke-pinned-image-${{ steps.decide.outputs.sha }}
 
       - name: Build the tenant image
         id: build
         if: ${{ steps.marker.outputs.cache-hit != 'true' || steps.decide.outputs.forced == 'true' }}
         env:
           FRONTEND_DISPATCH_TOKEN: ${{ secrets.FRONTEND_DISPATCH_TOKEN }}
+          FRONTEND_SOURCE_SHA: ${{ steps.decide.outputs.sha }}
         run: |
           set -euo pipefail
-          # A minute of slack: the runs list is eventually consistent, and clock skew that
-          # put `since` in the future would never match the run we just made.
-          since="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
-
-          GH_TOKEN="$FRONTEND_DISPATCH_TOKEN" gh workflow run build-tenant-image.yml \
-            --repo "$FRONTEND_REPO" --ref "$FRONTEND_REF" \
-            -f tenant_domain="$DOMAIN" \
-            -f image_tag="$IMAGE_TAG" \
-            -f restaurant_name="$TENANT_NAME" \
-            -f template="$TEMPLATE" \
-            -f currency="$CURRENCY"
-
-          # Match on `run-name`, which build-tenant-image sets to
-          # "build-tenant-image <image_tag>". That seam reached main with frontend #350,
-          # so unlike the merge chain — which still carries a time-matching fallback for
-          # refs that predate it — this can REQUIRE the name and fail loudly without it.
-          # A fallback that silently picks "some recent run" is how you verify the wrong
-          # build.
-          deadline=$(( $(date +%s) + BUILD_WAIT_SECS ))
-          run_id=""
-          while [ "$(date +%s)" -lt "$deadline" ]; do
-            run_id="$(GH_TOKEN="$FRONTEND_DISPATCH_TOKEN" gh run list \
-              --repo "$FRONTEND_REPO" --workflow build-tenant-image.yml \
-              --created ">=${since}" --limit 20 \
-              --json databaseId,displayTitle,status,conclusion \
-              --jq "[.[] | select(.displayTitle == \"build-tenant-image ${IMAGE_TAG}\")] | .[0].databaseId // empty")"
-            [ -n "$run_id" ] && break
-            sleep 10
-          done
-          if [ -z "$run_id" ]; then
-            echo "::error::no build-tenant-image run named 'build-tenant-image ${IMAGE_TAG}' appeared within ${BUILD_WAIT_SECS}s."
-            echo "::error::If the frontend's run-name has changed, fix the match rather than adding a fallback."
+          if [[ ! "$FRONTEND_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::The smoke build needs the exact frontend SHA from the probe."
             exit 1
           fi
-          echo "watching frontend run $run_id"
-          GH_TOKEN="$FRONTEND_DISPATCH_TOKEN" gh run watch "$run_id" --repo "$FRONTEND_REPO" --exit-status
+
+          # The remote workflow checks out source_ref even if main moves after the probe.
+          bash ./frontend-actions-run.sh build-tenant-image.yml "$BUILD_WAIT_SECS" \
+            "source_ref=$FRONTEND_SOURCE_SHA" "tenant_domain=$DOMAIN" \
+            "image_tag=$IMAGE_TAG" "restaurant_name=$TENANT_NAME" \
+            "template=$TEMPLATE" "currency=$CURRENCY" >/dev/null
 
       - name: Skipped the rebuild
         if: ${{ steps.build.outcome == 'skipped' }}
@@ -209,7 +181,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .smoke-image-marker
-          key: tenant-smoke-image-${{ steps.decide.outputs.sha }}
+          key: tenant-smoke-pinned-image-${{ steps.decide.outputs.sha }}
 
   smoke:
     name: provision, verify, destroy
@@ -238,54 +210,36 @@ jobs:
           printf '%s\n' "$STAGING_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Refuse if the fixture is not inert
+      - name: Lease and provision the disposable fixture
+        id: provision
         env:
           STAGING_USER: ${{ secrets.STAGING_USER }}
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
         run: |
           set -euo pipefail
-          ssh_box() {
-            ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
-              -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
-              -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" "$@"
-          }
-          # Read the status off the BOX's registry, not this checkout: the box's copy is
-          # the one provision-tenant.sh reads, and it is the one the chain would have
-          # acted on. Asking the repo would answer a different question.
-          #
-          # Fetched, then parsed HERE rather than parsed over SSH. A python snippet
-          # nested inside a remote command string is three layers of quoting deep, and
-          # its failure mode is a mangled script that prints nothing — which this guard
-          # would read as a status mismatch and report as entirely the wrong problem.
-          ssh_box "cat /opt/rumi/deploy/tenants/registry.yml" > /tmp/box-registry.yml
-          status="$(python3 -c 'import os,yaml; r=yaml.safe_load(open("/tmp/box-registry.yml")) or {}; t=(r.get("tenants") or {}).get(os.environ["SLUG"]); print(t.get("status","NO-STATUS") if t else "MISSING")')"
-          echo "on-box status for '${SLUG}': ${status}"
-          if [ "$status" != "$EXPECTED_STATUS" ]; then
-            echo "::error::registry entry '${SLUG}' has status '${status}', expected '${EXPECTED_STATUS}'."
-            echo "::error::Refusing to run. 'provisioning' means the merge chain owns this slug and may be mid-flight;"
-            echo "::error::anything else means the fixture was repurposed. Neither is safe to stand up from here."
-            exit 1
-          fi
-          # Nothing may be left over from a previous run — a surviving marker or tenant
-          # dir means the last teardown did not finish, and provisioning on top of it
-          # would test a re-provision rather than a first provision.
-          leftovers="$(ssh_box "ls -d /opt/rumi/tenants/${SLUG} 2>/dev/null || true")"
-          if [ -n "$leftovers" ]; then
-            echo "::error::/opt/rumi/tenants/${SLUG} still exists — a previous run did not tear down."
-            echo "::error::Clear it with: ./deprovision-tenant.sh ${SLUG} --drop-db --purge --no-archive"
-            exit 1
-          fi
-
-      - name: Provision on the box
-        env:
-          STAGING_USER: ${{ secrets.STAGING_USER }}
-          STAGING_HOST: ${{ secrets.STAGING_HOST }}
-        run: |
-          set -euo pipefail
+          attempt="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$attempt" =~ ^[1-9][0-9]*-[1-9][0-9]*$ && "$DOMAIN" =~ ^smoke([.][a-z0-9-]+)+$ ]]
           ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
             -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" \
-            "cd /opt/rumi/deploy && ./provision-tenant.sh '${SLUG}'"
+            "cd /opt/rumi/deploy && python3 ./provisioning-smoke-lease.py provision '$attempt' '$DOMAIN'"
+
+      - name: Verify the running frontend image revision
+        env:
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          FRONTEND_SOURCE_SHA: ${{ needs.image.outputs.frontend_sha }}
+        run: |
+          set -euo pipefail
+          revision="$(ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" \
+            "docker ps -q --filter label=com.docker.compose.project=tenant-${SLUG} --filter label=com.docker.compose.service=frontend-${SLUG} | xargs -r docker inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}'")"
+          if [[ ! "$revision" =~ ^[a-f0-9]{40}$ || "$revision" != "$FRONTEND_SOURCE_SHA" ]]; then
+            echo "::error::The running smoke frontend does not match the pinned frontend revision."
+            exit 1
+          fi
+          echo "The running smoke frontend matches $FRONTEND_SOURCE_SHA"
 
       - name: Verify the tenant over the public internet
         run: |
@@ -455,43 +409,21 @@ jobs:
           fi
           echo "the wall-clock key reached the container"
 
-      - name: Destroy the tenant
-        if: always()
+      - name: Destroy the leased fixture and verify absence
+        if: >-
+          always() && (steps.provision.outcome == 'success' || steps.provision.outcome == 'failure' ||
+          steps.provision.outcome == 'cancelled')
         env:
           STAGING_USER: ${{ secrets.STAGING_USER }}
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
         run: |
           set -euo pipefail
-          # ALWAYS, including on a failed verify: a smoke tenant left running is a
-          # half-built instance on a live box and a slug that cannot be re-run. `--purge`
-          # removes /opt/rumi/tenants/<slug>, which is what next week's guard checks for.
-          #
-          # `--no-archive` because a teardown now files a long-retention archive of the
-          # tenant it destroys, and this tenant is a robot: 52 archives a year of
-          # synthetic data, sitting for two years in the same place a departed customer's
-          # data does, and reported to the owner as if it were one.
+          attempt="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$attempt" =~ ^[1-9][0-9]*-[1-9][0-9]*$ && "$DOMAIN" =~ ^smoke([.][a-z0-9-]+)+$ ]]
           ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
             -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" \
-            "cd /opt/rumi/deploy && ./deprovision-tenant.sh '${SLUG}' --drop-db --purge --no-archive"
-
-      - name: Confirm nothing was left behind
-        if: always()
-        env:
-          STAGING_USER: ${{ secrets.STAGING_USER }}
-          STAGING_HOST: ${{ secrets.STAGING_HOST }}
-        run: |
-          set -euo pipefail
-          left="$(ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
-            -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
-            -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" \
-            "ls -d /opt/rumi/tenants/${SLUG} 2>/dev/null; docker ps -a --format '{{.Names}}' | grep '${SLUG}' || true")"
-          if [ -n "$left" ]; then
-            echo "::error::teardown incomplete, still present:"
-            echo "$left"
-            exit 1
-          fi
-          echo "box is clean"
+            "cd /opt/rumi/deploy && python3 ./provisioning-smoke-lease.py teardown '$attempt' '$DOMAIN'"
 
   # Its own job, so a failure in EITHER job is reported. It used to be a step inside the
   # single smoke job; once the image build moved out, a build failure would have gone to
@@ -522,15 +454,12 @@ jobs:
             "- slug: \`${SLUG}\` (${DOMAIN})" \
             "" \
             "If the failed job is \`image\`, nothing was provisioned and the box was never" \
-            "touched — the tenant image build in the frontend repo is what broke." \
+            "touched. Read the frontend revision probe or build error in that job." \
             "" \
-            "The teardown step runs on failure too, so the box should be clean — the run" \
-            "log's 'Confirm nothing was left behind' step says whether it is. If that step" \
-            "also failed, clear it by hand:" \
-            "" \
-            '```' \
-            "bash .ssh/staging.sh 'cd /opt/rumi/deploy && ./deprovision-tenant.sh ${SLUG} --drop-db --purge --no-archive'" \
-            '```')"
+            "The run only cleans up resources that still match its on-box lease." \
+            "Read 'Destroy the leased fixture and verify absence' in the run log." \
+            "If custody was refused, inspect the private staging lease and the registry" \
+            "before considering manual cleanup.")"
           existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
                         --search "\"$title\" in:title" --json number --jq '.[0].number // empty' || true)"
           if [ -n "$existing" ]; then

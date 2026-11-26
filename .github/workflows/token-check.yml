@@ -22,8 +22,8 @@ run-name: token-check ${{ github.event_name }}
 # WHAT A GREEN RUN HERE IS WORTH — the point is to be exact about this, because a check
 # that passes vacuously is worse than no check:
 #
-#   * Repository metadata access is separate from reading source revisions. Check the
-#     same commit endpoint that provisioning smoke uses, as well as workflow dispatch.
+#   * A successful read of the exact frontend probe run verifies the same Actions
+#     read/write operation that provisioning smoke uses to pin its build.
 #   * For a fine-grained PAT the `permissions` block the API returns describes the
 #     CALLER's role on the repo, not the token's grant. So write capability is proved
 #     only by writing. Both checks below perform a real write.
@@ -60,12 +60,8 @@ concurrency:
 
 env:
   FRONTEND_REPO: piwas-21/restaurant-app-frontend
-  # Dispatched with ref=develop because that is the frontend repo's DEFAULT branch and
-  # workflow_dispatch resolves the workflow file from there — a probe that only reached
-  # `main` would be undispatchable, the same seam that bit the O3 chain's run-name.
-  FRONTEND_REF: develop
-  FRONTEND_BUILD_REF: main
-  PROBE_WORKFLOW: token-probe.yml
+  FRONTEND_REF: main
+  PROBE_WAIT_SECS: "120"
   EXPIRY_FAIL_DAYS: "21"
   EXPIRY_WARN_DAYS: "60"
 
@@ -199,36 +195,11 @@ jobs:
             fi
           fi
 
-          # Metadata and Actions grants can succeed while this fails on a private repo.
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 \
-                   -H "Authorization: Bearer $FRONTEND_DISPATCH_TOKEN" \
-                   -H "Accept: application/vnd.github+json" \
-                   "${GITHUB_API_URL}/repos/${FRONTEND_REPO}/commits/${FRONTEND_BUILD_REF}" || echo 000)
-          case "$code" in
-            200) say "OK     GET .../commits/${FRONTEND_BUILD_REF} -> 200: frontend revision is readable" ;;
-            403|404) fail "frontend commit read -> $code: check Contents: read on ${FRONTEND_REPO}. Provisioning smoke cannot resolve its build revision." ;;
-            *) fail "frontend commit read -> $code (unexpected)" ;;
-          esac
-
-          # The write. `POST .../dispatches` needs Actions: write and answers 403 without
-          # it, so a 204 is the proof — the no-op token-probe.yml exists in the frontend
-          # repo purely so this can be asserted without building a tenant image.
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
-                   -H "Authorization: Bearer $FRONTEND_DISPATCH_TOKEN" \
-                   -H "Accept: application/vnd.github+json" \
-                   -H "Content-Type: application/json" \
-                   -d "{\"ref\":\"${FRONTEND_REF}\"}" \
-                   "${GITHUB_API_URL}/repos/${FRONTEND_REPO}/actions/workflows/${PROBE_WORKFLOW}/dispatches" \
-                   || echo 000)
-          case "$code" in
-            204) say "OK     POST .../${PROBE_WORKFLOW}/dispatches -> 204: Actions: write is granted" ;;
-            403) fail "dispatch -> 403: the token does NOT hold Actions: write. The merge chain cannot build a tenant image." ;;
-            404) fail "${PROBE_WORKFLOW} is not on ${FRONTEND_REPO}@${FRONTEND_REF} (404), so the only"
-                 say  "       write assertion for this token was never made. An unmade assertion is a"
-                 say  "       failed check, not a pass — merge the probe workflow to that repo's"
-                 say  "       DEFAULT branch (\`develop\`) and re-run." ;;
-            *)   fail "dispatch -> $code (unexpected)" ;;
-          esac
+          if sha="$(bash ./frontend-actions-run.sh token-probe.yml "$PROBE_WAIT_SECS" 2> >(tee -a "$out" >&2))"; then
+            say "OK     Actions dispatch and exact run readback pinned ${FRONTEND_REPO}@${FRONTEND_REF} to $sha."
+          else
+            fail "Cannot verify frontend Actions read/write on ${FRONTEND_REPO}. See runbook §0b."
+          fi
           rm -f "$hdrs"
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           exit 0

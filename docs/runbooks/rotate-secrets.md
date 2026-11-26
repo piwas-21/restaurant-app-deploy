@@ -99,7 +99,7 @@ size. A cadence nobody keeps is worse than a trigger everybody understands.
 
 | Secret | Where it is stored | Fine-grained access |
 |---|---|---|
-| `FRONTEND_DISPATCH_TOKEN` | Deploy repository Actions secrets | `piwas-21/restaurant-app-frontend` only, Actions read/write and Contents read |
+| `FRONTEND_DISPATCH_TOKEN` | Deploy repository Actions secrets | `piwas-21/restaurant-app-frontend` only, Actions read/write |
 | `DEPLOY_REGISTRY_READ_TOKEN` | Frontend repository Actions secrets | `piwas-21/restaurant-app-deploy` only, Contents read |
 
 Set each replacement through the named repository's Actions secret settings. Record its
@@ -107,8 +107,10 @@ expiry. Verify each credential while its target repository is private so public 
 mask a missing grant.
 
 - After updating `FRONTEND_DISPATCH_TOKEN`, run the deploy repository's `token-check.yml`
-  and `provisioning-smoke.yml` from `develop`. Require the frontend commit-read and workflow
-  dispatch checks and the complete provisioning smoke to succeed.
+  and `provisioning-smoke.yml` from `develop`. Require the correlated frontend probe
+  on `main` and the complete provisioning smoke to succeed. Both workflows read the
+  probe's exact run through the Actions API. Keep the probe on frontend `develop`
+  so dispatch is registered and on `main` so the release revision can be verified.
 - After updating `DEPLOY_REGISTRY_READ_TOKEN`, run frontend `release-tenant-images.yml`
   from `develop` with `dry_run: true`. Look for successful checkout and a populated plan
   from the private deploy registry. The dry run skips rebuilding and rolling tenant images.
