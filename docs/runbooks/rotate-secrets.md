@@ -95,6 +95,29 @@ size. A cadence nobody keeps is worse than a trigger everybody understands.
 
 ---
 
+## GitHub Actions cross-repository credentials
+
+| Secret | Where it is stored | Fine-grained access |
+|---|---|---|
+| `FRONTEND_DISPATCH_TOKEN` | Deploy repository Actions secrets | `piwas-21/restaurant-app-frontend` only, Actions read/write and Contents read |
+| `DEPLOY_REGISTRY_READ_TOKEN` | Frontend repository Actions secrets | `piwas-21/restaurant-app-deploy` only, Contents read |
+
+Set each replacement through the named repository's Actions secret settings. Record its
+expiry. Verify each credential while its target repository is private so public access cannot
+mask a missing grant.
+
+- After updating `FRONTEND_DISPATCH_TOKEN`, run the deploy repository's `token-check.yml`
+  and `provisioning-smoke.yml` from `develop`. Require the frontend commit-read and workflow
+  dispatch checks and the complete provisioning smoke to succeed.
+- After updating `DEPLOY_REGISTRY_READ_TOKEN`, run frontend `release-tenant-images.yml`
+  from `develop` with `dry_run: true`. Look for successful checkout and a populated plan
+  from the private deploy registry. The dry run skips rebuilding and rolling tenant images.
+
+Revoke the superseded credential once the replacement passes the applicable checks. For a
+blocked live frontend release, use the [pinned manual path](../../DEPLOYMENT.md#frontend-release-when-the-registry-checkout-fails).
+
+---
+
 ## Procedure: a tenant's database password
 
 **Rehearsed on staging against `demo`, 2026-09-04.** Roughly 2 minutes, one restart of that
