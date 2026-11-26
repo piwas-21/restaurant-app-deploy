@@ -174,4 +174,47 @@ else
   bad  "no --no-deps in the roll: $(calls)"
 fi
 
+echo "an explicitly invalid digest cannot select an unpinned refresh:"
+for invalid in '' sha256:bad; do
+  if output=$(EXPECTED_IMAGE_DIGEST="$invalid" bash "$SCRIPT" frontend tenant-acme 2>&1); then
+    bad 'expected an explicitly configured invalid digest to fail'
+  elif [[ "$?" -eq 2 && "$output" == *'EXPECTED_IMAGE_DIGEST must be a full sha256 digest'* ]]; then
+    pass 'the entry point refuses the invalid digest before reading the box environment'
+  else
+    bad "the refresh failed for the wrong reason: $output"
+  fi
+done
+
+echo "a digest-pinned roll verifies the local registry result before recreating:"
+cat > "$TMP/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TMPDIR_FOR_STUB/calls"
+if [[ "$1 $2" == "image inspect" ]]; then
+  cat "$TMPDIR_FOR_STUB/repo-digests"
+fi
+STUB
+export TAG=tenant-acme
+EXPECTED_IMAGE_DIGEST="sha256:$(printf 'a%.0s' {1..64})"
+other_digest="sha256:$(printf 'b%.0s' {1..64})"
+repo="${expected_image%:*}"
+: > "$TMP/calls"
+printf '%s\n' "$repo@$EXPECTED_IMAGE_DIGEST" > "$TMP/repo-digests"
+if roll_service "$TMP/tenant" frontend-acme "$expected_image" \
+   && [[ "$(count 'compose up')" == 1 ]] && [[ "$(head -n 1 "$TMP/calls")" == 'image inspect '* ]]; then
+  pass "matching digest is verified before the only Compose recreate"
+else
+  bad "a matching digest must permit the roll: $(calls)"
+fi
+
+for incorrect in "$repo@$other_digest" "other.example/frontend@$EXPECTED_IMAGE_DIGEST"; do
+  : > "$TMP/calls"
+  printf '%s\n' "$incorrect" > "$TMP/repo-digests"
+  if roll_service "$TMP/tenant" frontend-acme "$expected_image" >/dev/null 2>&1 \
+     || [[ "$(count 'compose up')" != 0 ]]; then
+    bad "wrong digest or repository reached Compose: $(calls)"
+  else
+    pass "wrong digest or repository leaves the service running its old image"
+  fi
+done
+
 exit "$fail"
