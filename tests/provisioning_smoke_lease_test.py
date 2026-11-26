@@ -171,6 +171,7 @@ class SmokeLeaseTests(unittest.TestCase):
     def test_refuses_invalid_published_or_live_listeners_before_connecting(self):
         for configured, running in (
             (None, ""), ("localhost:65536", ""), ("0.0.0.0:2019", ""),
+            ("localhost:2\u066019", ""),
             ("localhost:2019", "192.0.2.1:2019"), ("localhost:2019", "localhost:2020"),
             ("localhost:2019", "localhost:2019/path"),
         ):
@@ -189,6 +190,26 @@ class SmokeLeaseTests(unittest.TestCase):
                 self.box.caddy_servers()
         self.assertEqual([call.args[0] for call in self.box.command.call_args_list],
                          ["the Caddy admin listener", "the active Caddy routes"])
+
+    def test_postgres_username_remains_ascii(self):
+        env = self.box.deploy / ".env"
+        env.write_text(env.read_text().replace("postgres", "postgr\u00e9s"))
+        with self.assertRaisesRegex(fixture.Refusal, "PostgreSQL identity"):
+            self.box.database_state()
+        self.box.command.assert_not_called()
+
+    def test_lease_identifiers_reject_unicode_decimals(self):
+        self.database["cluster"] = "1\u06623"
+        with self.assertRaises(fixture.Refusal):
+            self.box.database_state()
+        for pattern, valid, invalid in (
+            (fixture.POSTGRES_OID, "123", "1\u06623"),
+            (fixture.WORKFLOW_ATTEMPT, "123-42", "1\u06623-42"),
+            (fixture.WORKFLOW_ATTEMPT, "123-42", "123-4\u0662"),
+        ):
+            with self.subTest(valid=valid, invalid=invalid):
+                self.assertIsNotNone(pattern.fullmatch(valid))
+                self.assertIsNone(pattern.fullmatch(invalid))
 
     def test_invalid_live_ownership_and_registry_drift_leave_the_lease(self):
         self.assertEqual(self.box.execute("provision", "5-1"), 0)

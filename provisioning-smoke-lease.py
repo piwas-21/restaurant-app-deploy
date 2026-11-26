@@ -26,6 +26,8 @@ LEASE_DIRECTORY = ".provisioning-smoke"
 COMPOSE = ("docker", "compose", "-f", "docker-compose.prod.yml", "exec", "-T")
 IPV4_LOOPBACK = "127.0.0.1"
 CADDY_ROUTES_PATH = "/config/apps/http/servers"
+POSTGRES_OID = re.compile(r"[1-9]\d*", re.ASCII)
+WORKFLOW_ATTEMPT = re.compile(r"[1-9]\d*-[1-9]\d*", re.ASCII)
 
 DATABASE_INVENTORY = """
 WITH fixture_db AS (SELECT oid, datdba FROM pg_database WHERE datname = :'database'),
@@ -80,7 +82,7 @@ def digest(value):
 def admin_port(address):
     if not isinstance(address, str):
         raise Refusal("Caddy admin configuration must name a loopback TCP listener.")
-    match = re.fullmatch(r"(?:localhost|127\.0\.0\.1):([1-9][0-9]{0,4})", address)
+    match = re.fullmatch(r"(?:localhost|127\.0\.0\.1):([1-9]\d{0,4})", address, re.ASCII)
     if match is None or int(match[1]) > 65535:
         raise Refusal("Caddy admin configuration must name a loopback TCP listener.")
     return match[1]
@@ -179,19 +181,20 @@ class SmokeBox:
                 if key in settings:
                     raise Refusal("The box has ambiguous PostgreSQL settings.")
                 settings[key] = value
-        if settings.get("BOX_ROLE") != "staging" or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", settings.get("POSTGRES_USER", "")):
+        username = settings.get("POSTGRES_USER", "")
+        if settings.get("BOX_ROLE") != "staging" or not re.fullmatch(r"[a-zA-Z_]\w*", username, re.ASCII):
             raise Refusal("Staging PostgreSQL identity cannot be verified.")
         options = [part for key, value in variables.items() for part in ("-v", f"{key}={value}")]
         exec_env = ("--env", "SMOKE_DB_PASSWORD") if password is not None else ()
         child_env = {**os.environ, "SMOKE_DB_PASSWORD": password} if password is not None else None
         return self.command(
-            label, *COMPOSE, *exec_env, "postgres", "psql", "-X", "-qAt", "-U", settings["POSTGRES_USER"],
+            label, *COMPOSE, *exec_env, "postgres", "psql", "-X", "-qAt", "-U", username,
             "-d", "postgres", "-v", "ON_ERROR_STOP=1", *options, stdin=sql, env=child_env,
         ).strip()
 
     def database_state(self, name=DB):
         state = json.loads(self.postgres("PostgreSQL custody", DATABASE_INVENTORY, database=name, role=name))
-        if not re.fullmatch(r"[0-9]+", state["cluster"]) or state["foreign_role_use"] is not False:
+        if not re.fullmatch(r"\d+", state["cluster"], re.ASCII) or state["foreign_role_use"] is not False:
             raise Refusal("The PostgreSQL role has unexpected privileges or ownership.")
         if state["database"] is not None and (state["role"] is None or state["owner"] != state["role"]):
             raise Refusal("The smoke database is not owned by its expected role.")
@@ -221,7 +224,7 @@ CREATE ROLE :"role" LOGIN PASSWORD :'role_password';
 SELECT oid::text FROM pg_roles WHERE rolname = :'role';
 COMMIT;
 """, role=database, password=password)
-        if not re.fullmatch(r"[1-9][0-9]*", role_oid):
+        if not POSTGRES_OID.fullmatch(role_oid):
             raise Refusal("PostgreSQL did not identify the role just created.")
         lease["created"]["role"] = role_oid
         self.save(lease)
@@ -230,7 +233,7 @@ CREATE DATABASE :"database" OWNER :"role";
 SELECT oid::text || ':' || datdba::text FROM pg_database WHERE datname = :'database';
 """, database=database, role=database)
         database_oid, sep, owner_oid = result.partition(":")
-        if not re.fullmatch(r"[1-9][0-9]*", database_oid) or not sep or owner_oid != role_oid:
+        if not POSTGRES_OID.fullmatch(database_oid) or not sep or owner_oid != role_oid:
             raise Refusal("PostgreSQL did not identify the database just created under its new role.")
         lease["created"]["database"] = database_oid
         self.save(lease)
@@ -286,19 +289,7 @@ SELECT oid::text || ':' || datdba::text FROM pg_database WHERE datname = :'datab
             raise Refusal("Caddy did not return its active HTTP servers.")
         return servers
 
-    def snapshot(self, database=DB):
-        tenant = inspect_path(self.tenant, stat.S_ISDIR)
-        compose = inspect_path(self.tenant / "docker-compose.yml", stat.S_ISREG)
-        env = inspect_path(self.tenant / ".env", stat.S_ISREG)
-        route = inspect_path(self.route, stat.S_ISREG)
-        if not self.route.parent.is_dir():
-            raise Refusal("The staging route directory is missing.")
-        for path in self.route.parent.glob("*.caddy"):
-            if path != self.route and self.domain in path.read_text().lower():
-                raise Refusal("Another Caddy site file claims the smoke hostname.")
-        active_routes = sorted(active_host_routes(self.caddy_servers(), self.domain))
-        if active_routes and not route:
-            raise Refusal("Caddy has an active smoke route without its expected site file.")
+    def smoke_containers(self):
         containers = []
         services = set()
         expected_services = {f"{service}-{SLUG}" for service in ("backend", "frontend", "redis")}
@@ -312,6 +303,22 @@ SELECT oid::text || ':' || datdba::text FROM pg_database WHERE datname = :'datab
                     raise Refusal("An unexpected or duplicate container claims the smoke project.")
                 services.add(service)
                 containers.append(identity)
+        return containers
+
+    def snapshot(self, database=DB):
+        tenant = inspect_path(self.tenant, stat.S_ISDIR)
+        compose = inspect_path(self.tenant / "docker-compose.yml", stat.S_ISREG)
+        env = inspect_path(self.tenant / ".env", stat.S_ISREG)
+        route = inspect_path(self.route, stat.S_ISREG)
+        if not self.route.parent.is_dir():
+            raise Refusal("The staging route directory is missing.")
+        for path in self.route.parent.glob("*.caddy"):
+            if path != self.route and self.domain in path.read_text().lower():
+                raise Refusal("Another Caddy site file claims the smoke hostname.")
+        active_routes = sorted(active_host_routes(self.caddy_servers(), self.domain))
+        if active_routes and not route:
+            raise Refusal("Caddy has an active smoke route without its expected site file.")
+        containers = self.smoke_containers()
         volumes = set(self.command(
             "Docker volume labels", "docker", "volume", "ls", "--filter",
             f"label=com.docker.compose.project={PROJECT}", "--format", "{{.Name}}",
@@ -429,7 +436,7 @@ SELECT oid::text || ':' || datdba::text FROM pg_database WHERE datname = :'datab
 if __name__ == "__main__":
     try:
         operation, run, domain = sys.argv[1:]
-        if operation not in {"provision", "teardown", "create-db", "drop-db"} or not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run):
+        if operation not in {"provision", "teardown", "create-db", "drop-db"} or not WORKFLOW_ATTEMPT.fullmatch(run):
             raise Refusal("Invalid smoke operation or workflow attempt.")
         if not re.fullmatch(r"smoke(?:\.[a-z0-9][a-z0-9-]*){2,}", domain):
             raise Refusal("Invalid smoke hostname.")
