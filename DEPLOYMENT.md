@@ -1,11 +1,11 @@
 # RUMI + Sofra — Deployment & Rollback runbook
 
-Canonical runbook for shipping RUMI to production (and Sofra to the staging box)
-and rolling back. Each environment is a single Netcup box running the stack via
-Docker Compose; images are built in CI and pulled from GHCR. The app repos link here.
+Canonical runbook for deploying and rolling back the restaurant app on the
+production and staging hosts. Each Netcup host runs Docker Compose and pulls
+CI-built images from GHCR. The app repositories link here.
 
 > **Audience:** anyone promoting a release or responding to a bad deploy.
-> **Box / secrets setup:** see [README.md](README.md).
+> **New or replacement box:** see [Box setup](#box-setup).
 
 ---
 
@@ -15,8 +15,7 @@ Docker Compose; images are built in CI and pulled from GHCR. The app repos link 
 merge to main ─► build-image.yml ─► GHCR (:latest, :sha-<commit>) ─► deploy.yml ─► SSH ─► box: deploy.sh
  (app repo)       (build + push)        (image registry)            (auto/manual)        (pull + up -d)
 
-push to main ─► sync-to-box.yml (prod) + sync-to-staging.yml (staging) ─► rsync ─► box: /opt/rumi/deploy   (this repo: infra files only)
- (this repo)
+infra change on main ─► sync-to-box.yml (prod) + sync-to-staging.yml (staging) ─► rsync ─► /opt/rumi/deploy
 ```
 
 - **Two app repos, one box.** `restaurant-app-backend` and `restaurant-app-frontend`
@@ -25,8 +24,9 @@ push to main ─► sync-to-box.yml (prod) + sync-to-staging.yml (staging) ─�
   `pull` and `up -d` for the **whole legacy stack**; any service whose pinned image
   or configuration changed can also be recreated. Verify both app revisions.
 - **This repo is the source of truth for infra files** (compose, Caddyfile,
-  `deploy.sh`, scripts). `sync-to-box.yml` rsyncs them to the box on every push;
-  the box is a plain directory, not a git checkout.
+  `deploy.sh`, scripts). The sync workflows copy infra changes on `main` to
+  plain directories on the boxes. Changes limited to `README.md`,
+  `DEPLOYMENT.md` and `.gitignore` do not trigger sync.
 - **Image tags.** Every push to `main` publishes `latest` (moving) and
   `sha-<40-hex-commit>` (immutable). Rollbacks target the immutable `sha-` tag.
 - **`.env` on the box pins what's running:** `BACKEND_TAG` / `FRONTEND_TAG`.
@@ -38,6 +38,32 @@ push to main ─► sync-to-box.yml (prod) + sync-to-staging.yml (staging) ─�
   CI SSH deploy before any container changes. After a root-side edit, restore
   `rumi:rumi` ownership and mode 600, then verify access as `rumi`.
 
+### Box setup
+
+On a new or replacement host, use [`provision.sh`](provision.sh) to set up
+Docker, rsync and the deploy user, then populate `/opt/rumi/deploy`.
+Treat the deploy account as a privileged operator identity. It has Docker
+access and a passwordless `chown -h` sudo rule with a wildcard argument. Use
+a dedicated CI SSH key with a verified host key.
+See the [production sync workflow](.github/workflows/sync-to-box.yml) and
+[staging sync workflow](.github/workflows/sync-to-staging.yml) for the CI SSH
+settings each box uses.
+For a fresh production stack, run [`gen-secrets.sh`](gen-secrets.sh) from the
+deploy directory to scaffold the box-local settings from the production
+templates. Fill the script's remaining configuration prompts. For a
+replacement carrying tenant data, follow [Backups & restore](#backups--restore).
+For the app staging templates and bring-up, see [Staging environment](#staging-environment-separate-box).
+
+The box pulls CI-built images from GHCR. Use approved read-only registry access
+for packages that require authentication. Keep the package's approved visibility.
+Frontend `NEXT_PUBLIC_*` values are set at image build time.
+When configuring Google sign-in, register the site's public HTTPS origin on the
+web OAuth client. See [Google's web sign-in setup](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid).
+
+For a fresh stack, verify migrations and admin login, then rotate bootstrap
+credentials before opening the site. The commissioning checks also cover public
+HTTPS, configured sign-in methods, upload and display, and live order updates.
+
 ---
 
 ## Staging environment (separate box)
@@ -46,8 +72,8 @@ A **second, independent Netcup box** (`159.195.34.105`, Netcup hostname
 `v2202607374190477434.megasrv.de` — SSH/DNS only, **never a TLS name**) runs the
 same stack as a staging/rehearsal environment, fully isolated from the client's
 prod box. It is reached on the web as **`https://staging.fooderist.com`**.
-Purpose: validate fixes and the SaaS transition live before promoting to the one
-production tenant (rumirestaurant.ch).
+Use this environment to validate app changes before promoting them to
+production tenants.
 
 **Caddy config changes need a container RECREATE, not a reload.** The box copy of
 `Caddyfile` / `Caddyfile.staging` / tenant snippets is a bind-mounted file; `rsync` replaces the
@@ -84,9 +110,10 @@ deploy (the `:latest` fix gated it to `main`; backend + frontend both publish
 
 **First-time bring-up (once the box is provisioned):**
 ```bash
-# 1. Provision (as root on the staging box) — installs Docker, rumi user, hardening:
-ssh root@159.195.34.105 'bash -s' < provision.sh      # SEED SSH_PUBKEY first (see README)
-# 2. Get infra files onto the box (manual until sync-to-staging.yml is enabled):
+# 1. Provision as root. Before step 2, install the approved SSH public key
+#    for the rumi deploy user and verify that user can connect.
+ssh root@159.195.34.105 'bash -s' < provision.sh
+# 2. Seed infra files manually for first bring-up:
 rsync -az --exclude='.git/' --exclude='.env' --exclude='app-secrets.json' \
   ./ rumi@159.195.34.105:/opt/rumi/deploy/
 # 3. On the box: scaffold .env + app-secrets.json FROM THE STAGING TEMPLATES with
@@ -108,15 +135,16 @@ docker run --rm amir20/dozzle:v10.6.6 generate admin --name 'RUMI Staging Ops' -
 #    we control, ttl>=7200 — use ./domainio-dns.sh); Caddy needs it for ACME:
 ./deploy.sh
 ```
-Verify: `https://staging.fooderist.com/` (200) and
-`https://staging.fooderist.com/api/health` (200), same as the prod checks below.
+Verify that `https://staging.fooderist.com/api/health` returns 200 and that
+`https://staging.fooderist.com/` serves the app. If the root returns 307, check
+that its Location points to a canonical locale on the same origin and that
+page returns 200.
 The box's `*.megasrv.de` hostname serves **no** TLS and never will — see the
 site-address note above.
 
-**Auto-sync:** `sync-to-staging.yml` triggers on push to `main` (enabled 2026-07-03
-once the `STAGING_*` repo secrets were set), so staging tracks infra changes
-automatically (like `sync-to-box.yml` does for prod). `workflow_dispatch` remains
-available for manual re-syncs.
+**Auto-sync:** `sync-to-staging.yml` copies infra changes on `main` using the
+`STAGING_*` repository secrets. Use `workflow_dispatch` for an explicit
+re-sync.
 
 ### Sofra marketing site (staging box only)
 
@@ -1655,21 +1683,31 @@ block for readability. See the comment above that block in `Caddyfile`.
 
 ## Emergency manual deploy (CI/SSH-from-Actions unavailable)
 
+Use an already-published `sha-<40-hex-commit>` tag available to the deploy user.
+From the deploy checkout, replace the example tag before running the command.
+The production wrapper connects as root, so run the deploy as `rumi` under
+the same lock used by the Actions workflows.
+
 ```bash
-ssh rumi@159.195.137.101
-cd /opt/rumi/deploy
-BACKEND_TAG=sha-<40hex> ./deploy.sh      # rollback backend
-FRONTEND_TAG=latest    ./deploy.sh       # redeploy frontend
-./deploy.sh                              # deploy whatever .env currently pins
+bash .ssh/box.sh 'cd /opt/rumi/deploy && runuser -u rumi -- env BACKEND_TAG=sha-REPLACE_WITH_FULL_COMMIT flock -w 300 /tmp/rumi-deploy.lock ./deploy.sh'
 ```
-`deploy.sh` is idempotent and persists the tag to `.env`.
+
+Set `FRONTEND_TAG` instead for a frontend rollback. Omit the tag assignment to
+redeploy the current pins. `deploy.sh` persists the selected tag in `.env`
+before it pulls images. Check the saved pins if the pull fails. Verify both
+app revisions and follow the database compatibility and tenant guidance in
+[Rollback](#rollback).
 
 ---
 
 ## Updating infra files (compose / Caddyfile / deploy.sh)
 
-Edit here, open a PR, merge to `main` → `sync-to-box.yml` (prod) + `sync-to-staging.yml` (staging) rsync to the boxes.
-The sync **copies files only** — it does not restart anything:
+Open a PR to `develop`, then release to `main`. Infra changes trigger the
+production and staging sync workflows. They copy files without restarting
+services. It preserves generated
+`caddy-tenants/<slug>.caddy` files and excludes box-local settings. The
+production workflow reports leftover files with an rsync dry run. Review each
+reported file before removing it.
 
 - A `docker-compose.prod.yml` change takes effect on the next `./deploy.sh`.
 - A `Caddyfile` change needs the **caddy container recreated**, not just reloaded:
@@ -1789,7 +1827,9 @@ disagree — see [rotate-secrets.md](docs/runbooks/rotate-secrets.md).
 The companion is a **freshness readout** on the founder's `/admin`, so a reader can see when
 each sweep last actually ran: piwas-21/sofra#209.
 
-## Backups & restore (cross-box, since 2026-07-09)
+<a name="backups"></a>
+
+## Backups & restore
 
 > **Rotating a secret?** [docs/runbooks/rotate-secrets.md](docs/runbooks/rotate-secrets.md)
 > — one section per secret, written from a rotation actually rehearsed on staging.
@@ -1840,29 +1880,43 @@ RESTIC_PASSWORD=<generated once — escrowed>
 4. crontabs — staging (`crontab -e` as rumi): `15 2 * * * /opt/rumi/deploy/backup-dump.sh >> /opt/rumi/backups/backup.log 2>&1` · prod (root): the same at 02:15 → `/var/log/rumi-backup.log`, plus `0 3 * * * /opt/rumi/deploy/backup-offsite.sh >> /var/log/rumi-backup.log 2>&1`. **Since 2026-08-21, both boxes also run the control-plane agent** — `*/5 * * * * /opt/rumi/deploy/backup-agent.sh >> …/backup.log 2>&1` (it is a host cron job, not a container, and it is inert until `BACKUP_AGENT_SECRET` is set).
 5. `restic >= 0.14` on prod — `backup-erase-tenant.sh` uses `restic rewrite --exclude … --forget`, which is what makes a deletion request reachable inside an existing snapshot. `restic version` on the box; `apt-get install -y restic` if it predates that.
 
-**Verify** any time: `restic -r <repo> snapshots` shows last night's pair; the
-nightly `check --read-data-subset=10%` continuously exercises repo integrity.
-Logs: `/var/log/rumi-backup.log` (prod), `/opt/rumi/backups/backup.log`
-(staging). Check freshness during the quarterly `docker stats` re-tune ritual.
+**Verify backup production and shipment.** Find the most recent successful
+nightly run in `/var/log/rumi-backup.log` on prod or
+`/opt/rumi/backups/backup.log` on staging. For the base stack, match the
+completed job to the same UTC timestamp on the nonempty cluster dump and
+uploads archive. Check the uploads phase for a tar warning. The final dump
+marker can precede a per-tenant failure summary, so check that separately.
+The offsite job reports shipment and runs `check --read-data-subset=10%`.
+For an authorized repository inventory, filter `restic snapshots` by
+`prod-dumps` in repo A or `staging-dumps` in repo B. Both repositories also
+hold the separately tagged `tenant-archive` series.
 
-**Restore — single database** (inspect or recover one DB, e.g. `restaurantdb`):
+**Restore one database.** In an authorized recovery environment, record the
+snapshot ID from the correct dump series and inspect the snapshot file paths
+with `restic ls`. Select a specific cluster dump and extract only that file to
+a private scratch directory using `restic -r <repo> restore <snapshot-id> --target
+<scratch> --include <absolute-snapshot-file-path>`. Restic retains the absolute
+path under the scratch root. Repo A's production files are under
+`/opt/rumi/backups/dumps/` in the snapshot. Repo B's staging files are under
+`/opt/rumi/backups/staging-mirror/`.
 
-```bash
-# restic restores ABSOLUTE paths under --target — the two repos hold different dirs:
-#   repo B (staging's data, local on prod):  .../staging-mirror/cluster-<ts>.sql.gz
-#   repo A (prod's data, sftp on staging):   .../dumps/cluster-<ts>.sql.gz  (add the
-#   same -o "sftp.command=…" as backup-offsite.sh)
-restic -r /opt/rumi/backups/restic-staging restore latest --target /tmp/r
-gunzip /tmp/r/opt/rumi/backups/staging-mirror/cluster-<ts>.sql.gz
-# cluster dump is plain SQL: load it into a scratch postgres:16 container on the
-# private network, then pg_dump just the database you need out of it.
-```
+Repo A uses the SFTP options from [`backup-offsite.sh`](backup-offsite.sh).
+The gzip contains cluster-wide SQL with roles and database creation and
+cleanup statements. Initialize a disposable PostgreSQL 16 instance with a
+bootstrap superuser name absent from the dump. Connect to its `postgres`
+database with `psql -X` for the cluster load, then extract the required
+database with `pg_dump`. See the [PostgreSQL cluster dump notes](https://www.postgresql.org/docs/16/app-pg-dumpall.html#APP-PG-DUMPALL-NOTES).
 
-**Restore — full box loss**: provision the replacement (provision.sh §Phase 0/1),
-restore the latest snapshot from the *surviving* box's repo, load the cluster
-dump into the fresh postgres (`gunzip -c cluster-*.sql.gz | docker compose exec -T postgres psql -U <user> -d postgres`),
-untar uploads into the volume and `deploy-config`/`tenants` into place, `up -d`,
-re-point DNS. Drill this quarterly alongside the re-tune.
+**Restore the whole box.** Provision the replacement, then select the exact
+snapshot and intended dump timestamp from the surviving box's dump series.
+Load the cluster dump into the fresh PostgreSQL instance. Restore the matching
+uploads to the volume and the matching `deploy-config` and `tenants` archives
+to their intended paths. Start the replacement stack and verify it before
+re-pointing DNS. Drill this quarterly alongside the re-tune.
+
+Preserve named volumes during redeployments. Redis, Data Protection keys and
+Caddy state require separate preservation if the recovery plan depends on
+them.
 
 ### Two retention regimes, and why (2026-08-21)
 
@@ -1914,9 +1968,11 @@ loop writes one gzip per tenant per night. It deliberately does **not** duplicat
 those are the big bytes, they change rarely, and `tenants-<ts>.tar.gz` already covers them
 box-wide. A tenant's files get their own copy exactly once: when they leave.
 
-`managed: legacy` (RUMI, tenant 1 — ADR-006) is excluded in exactly one place,
-`bk_registry_tenants` in `backup-lib.sh`, and a unit test asserts it never appears in either
-box's list. RUMI shares the MAIN compose project and its data is in the cluster dump.
+`managed: legacy` (RUMI, tenant 1, ADR-006) is excluded from the per-tenant dump
+selector in `backup-lib.sh`. RUMI uses the base Compose project on prod. Its
+`restaurantdb` is in `cluster-<ts>.sql.gz` and files from the base
+`deploy_uploads` volume are in `uploads-<ts>.tar.gz` from the same nightly run.
+These two files have no per-file checksum sidecars or tenant archive manifest.
 
 ### When a tenant leaves
 
@@ -1948,10 +2004,10 @@ still there and still valid; nothing deletes them.
 cat /opt/rumi/backups/archive/<slug>/*/manifest.json
 ```
 
-### Restore rehearsal — a backup that has never been restored is a hope
+### Managed tenant database rehearsal
 
-Everything else about these backups is proven by observation (cron ran, the file exists,
-restic reports a snapshot) and **none of it answers whether the artifact loads.**
+Rehearsal checks whether the selected database artifact loads. Use the tenant
+restore script for managed tenant dumps and archived databases.
 
 ```bash
 # REHEARSE (the default — it never touches the tenant's real database)
@@ -1960,26 +2016,27 @@ restic reports a snapshot) and **none of it answers whether the artifact loads.*
 ./restore-tenant.sh <slug> --from archive:latest     # rehearse the departed-tenant archive
 ```
 
-The rehearsal loads the artifact into a throwaway database and checks five things: the gzip
-stream is intact; the checksum recorded at write time still matches; postgres raises no
-unexpected `ERROR`; **the number of tables that ended up in the database equals the number
-of `CREATE TABLE` statements in the dump** (a truncated dump fails this even when it loads
-quietly); and the rows are counted and reported. It then drops the scratch database — and
-the placeholder role it may have had to invent, because a departed tenant's role was
-dropped with its database — on a trap, so a failed rehearsal leaves nothing behind either.
+The rehearsal checks gzip integrity and validates the recorded checksum when
+present. A missing checksum produces a warning. The load into a throwaway
+database checks for unexpected PostgreSQL errors and requires the resulting
+table count to match the `CREATE TABLE` statements in the dump. It reports the
+restored row count, then drops the scratch database and any placeholder role
+created for the rehearsal.
 
-`--from latest` means **the newest DUMP by the timestamp in its name**, and the resolved
-artifact is printed with its age (`taken 4h ago`) so a stale pick is visible without running
-`--list`. Ordering by filename was the bug here until 2026-09-02: a dump is
-`<slug>-<kind>-<stamp>.sql.gz`, so `manual` and `scheduled` sorted before the timestamp and a
-manual dump taken seconds before a risky change lost to a scheduled one from the week before.
-Archives are a **separate** question — `--from archive:latest` — because they are named by the
-stamp alone and belong to departed tenants.
+`--from latest` selects the newest per-tenant dump by the UTC timestamp in its
+filename, across scheduled and manual dumps. With no per-tenant dumps, it
+selects the newest archive directory and requires a database dump inside it.
+Use `--from archive:latest` to select an archive explicitly. The script prints
+the chosen artifact and its age so the operator can spot a stale selection.
 
-**Weekly, unmocked, against the real staging box:** `.github/workflows/backup-rehearsal.yml`
-(Tuesdays 05:23 UTC), the same precedent as `provisioning-smoke.yml`. That workflow proves a
-tenant can be *created*; this one proves one can be *brought back*. A failure opens/updates
-a `backup rehearsal failed` issue.
+The [weekly backup rehearsal](.github/workflows/backup-rehearsal.yml) runs
+Tuesdays at 05:23 UTC against the staging box. The automatic sweep selects
+`managed: scripts` tenants assigned to that box in its registry, skipping the
+temporary `smoke` fixture. Each rehearsal loads the selected tenant database
+artifact. A retired tenant still selected by the sweep can exercise archive
+fallback once its per-tenant dumps expire. Rehearsal covers the database only,
+including when an archive is selected. A failure opens or updates a
+`backup rehearsal failed` issue.
 
 **Bringing a returning tenant back for real:**
 
@@ -1993,6 +2050,30 @@ a `backup rehearsal failed` issue.
 4. `./restore-tenant.sh <slug> --from <ref> --into <their db> --force` to load the data over
    the freshly migrated (empty) schema, then restart that tenant's containers.
 5. Untar `uploads.tar.gz` from the archive into `/opt/rumi/tenants/<slug>/uploads`.
+
+### Isolated restore proof for pilot table-service data
+
+[Backend #694](https://github.com/piwas-21/restaurant-app-backend/issues/694)
+requires a snapshot and restore proof for each database in the proposed
+reset. Legacy RUMI and the app staging base database need separate rehearsals
+outside the weekly managed-tenant job. The legacy RUMI evidence covers the
+completed nightly job, matching cluster and uploads artifacts, reported
+offsite shipment and a sampled repository check. An exact isolated restore
+of the legacy pair remains open.
+
+Before any approved reset, record the exact backup reference for each
+affected tenant and prove the database loads in isolation. For RUMI,
+identify the cluster dump and base uploads archive by one UTC dump stamp.
+Record the snapshot ID if recovering from restic. Load the cluster dump into
+a disposable PostgreSQL 16 instance and extract `restaurantdb`. Check that
+the paired uploads archive extracts to private scratch storage and that the
+restored application can read the expected uploads. Keep the rehearsal
+isolated from tenant traffic, printer jobs and payment providers.
+
+Attach exact aggregate counts for the data in the proposed reset and the
+identities and financial history to preserve. Keep the restore result,
+before/after counts for any approved reset, and connected workflow acceptance
+as separate evidence. The reset scope and authorization are tracked in #694.
 
 ### Reading a backup to repair data, not to restore a box (`repair-order-ingredients.sh`)
 
