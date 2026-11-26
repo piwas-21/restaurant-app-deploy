@@ -2,7 +2,7 @@
 # Dispatch one frontend workflow and write only the correlated run's trigger SHA to stdout.
 set -euo pipefail
 
-readonly api_version=2026-03-10
+readonly api_version=2022-11-28
 readonly request_timeout=15
 readonly poll_interval=5
 
@@ -26,7 +26,7 @@ fi
 github_host="${GITHUB_SERVER_URL#*://}"
 workflow_path=".github/workflows/$workflow"
 workflow_route="repos/$FRONTEND_REPO/actions/workflows/$workflow"
-dispatch_fields=(--raw-field "ref=refs/heads/$FRONTEND_REF")
+dispatch_fields=(--field "return_run_details=true" --raw-field "ref=refs/heads/$FRONTEND_REF")
 for input in "$@"; do
   key="${input%%=*}"
   [[ "$input" == *=* && "$key" =~ ^[a-z_]+$ ]] || fail "Invalid frontend workflow input."
@@ -45,8 +45,8 @@ workflow_id="$(jq -er --arg path "$workflow_path" '
   | .id | select(type == "number" and . > 0 and . == floor)
 ' <<< "$metadata")" || fail "GitHub did not identify the expected active frontend workflow."
 
-# The pinned API version returns a specific run ID for this POST. Never retry
-# a dispatch or discover a candidate by scanning the recent runs.
+# This API version returns the run ID only when return_run_details is true.
+# Refuse an empty response and only retry reads of the exact returned run.
 dispatch="$(github_actions_api --method POST "$workflow_route/dispatches" \
   "${dispatch_fields[@]}")" ||
   fail "Cannot dispatch the frontend workflow. Verify the token has frontend Actions read/write."

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
@@ -198,6 +199,27 @@ class SmokeLeaseTests(unittest.TestCase):
         with self.assertRaisesRegex(fixture.Refusal, "does not own a complete"):
             self.box.execute("teardown", "5-1")
         self.assertEqual(self.box.operate.call_count, 1)
+
+    def test_password_only_enters_the_role_creates_subprocess_environment(self):
+        password = secrets.token_hex(16)
+        name = fixture.CI_DB_PREFIX + "a" * 24
+        self.box.private.mkdir(mode=0o700)
+        self.box.child_lease = Mock(return_value={
+            "database": name, "cluster": self.database["cluster"], "created": {"database": None, "role": None},
+        })
+        self.box.command.side_effect = [json.dumps(self.database), "789", "456:789"]
+        self.assertEqual(self.box.create_database(password), 0)
+
+        probe, role, database = self.box.command.call_args_list
+        self.assertIn("--env", role.args)
+        self.assertIn("SMOKE_DB_PASSWORD", role.args)
+        self.assertEqual(role.kwargs["env"]["SMOKE_DB_PASSWORD"], password)
+        self.assertIn(r"\getenv role_password SMOKE_DB_PASSWORD", role.kwargs["sql"])
+        self.assertIn("PASSWORD :'role_password'", role.kwargs["sql"])
+        for command in (probe, role, database):
+            self.assertNotIn(password, " ".join(command.args) + command.kwargs["sql"])
+        self.assertIsNone(probe.kwargs["env"])
+        self.assertIsNone(database.kwargs["env"])
 
     def test_lifecycle_requires_the_same_registry_and_held_lease(self):
         raw = self.registry.read_bytes()

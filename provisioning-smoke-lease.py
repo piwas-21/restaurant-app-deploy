@@ -153,13 +153,15 @@ class SmokeBox:
                 raise Refusal("Another registry entry claims the smoke hostname.")
         return digest(raw)
 
-    def command(self, label, *args, sql=None):
-        result = subprocess.run(args, cwd=self.deploy, input=sql, text=True, capture_output=True, check=False, timeout=30)
+    def command(self, label, *args, sql=None, env=None):
+        result = subprocess.run(
+            args, cwd=self.deploy, input=sql, env=env, text=True, capture_output=True, check=False, timeout=30,
+        )
         if result.returncode != 0:
             raise Refusal(f"Cannot verify {label} on the staging box.")
         return result.stdout
 
-    def postgres(self, label, sql, **variables):
+    def postgres(self, label, sql, *, password=None, **variables):
         settings = {}
         for line in (self.deploy / ".env").read_text().splitlines():
             key, sep, value = line.partition("=")
@@ -170,9 +172,11 @@ class SmokeBox:
         if settings.get("BOX_ROLE") != "staging" or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", settings.get("POSTGRES_USER", "")):
             raise Refusal("Staging PostgreSQL identity cannot be verified.")
         options = [part for key, value in variables.items() for part in ("-v", f"{key}={value}")]
+        exec_env = ("--env", "SMOKE_DB_PASSWORD") if password is not None else ()
+        child_env = {**os.environ, "SMOKE_DB_PASSWORD": password} if password is not None else None
         return self.command(
-            label, *COMPOSE, "postgres", "psql", "-X", "-qAt", "-U", settings["POSTGRES_USER"],
-            "-d", "postgres", "-v", "ON_ERROR_STOP=1", *options, sql=sql,
+            label, *COMPOSE, *exec_env, "postgres", "psql", "-X", "-qAt", "-U", settings["POSTGRES_USER"],
+            "-d", "postgres", "-v", "ON_ERROR_STOP=1", *options, sql=sql, env=child_env,
         ).strip()
 
     def database_state(self, name=DB):
@@ -200,12 +204,13 @@ class SmokeBox:
         lease = self.child_lease(provisioning=True)
         database = lease["database"]
         self.require_created_database(lease, self.database_state(database))
-        role_oid = self.postgres("exclusive smoke role creation", f"""
+        role_oid = self.postgres("exclusive smoke role creation", r"""
+\getenv role_password SMOKE_DB_PASSWORD
 BEGIN;
-CREATE ROLE :"role" LOGIN PASSWORD '{password}';
+CREATE ROLE :"role" LOGIN PASSWORD :'role_password';
 SELECT oid::text FROM pg_roles WHERE rolname = :'role';
 COMMIT;
-""", role=database)
+""", role=database, password=password)
         if not re.fullmatch(r"[1-9][0-9]*", role_oid):
             raise Refusal("PostgreSQL did not identify the role just created.")
         lease["created"]["role"] = role_oid
@@ -399,7 +404,7 @@ if __name__ == "__main__":
         if operation in {"create-db", "drop-db"}:
             if run != os.environ.get("SMOKE_LEASE_RUN"):
                 raise Refusal("The PostgreSQL operation does not identify this lease.")
-            sys.exit(box.create_database(os.environ.get("SMOKE_DB_PASSWORD", "")) if operation == "create-db"
+            sys.exit(box.create_database(os.environ.pop("SMOKE_DB_PASSWORD", "")) if operation == "create-db"
                      else box.drop_database())
         sys.exit(box.execute(operation, run))
     except Refusal as failure:

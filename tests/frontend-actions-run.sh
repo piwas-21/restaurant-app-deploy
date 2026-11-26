@@ -52,7 +52,7 @@ args = sys.argv[1:]
 with log.open("a") as output:
     output.write(json.dumps(args) + "\\n")
 assert os.environ["GH_TOKEN"] == os.environ["FRONTEND_DISPATCH_TOKEN"]
-assert args[:5] == ["api", "--hostname", "git", "--header", "X-GitHub-Api-Version: 2026-03-10"]
+assert args[:5] == ["api", "--hostname", "git", "--header", "X-GitHub-Api-Version: 2022-11-28"]
 step = len(previous)
 routes = config["routes"]
 assert args[5:] == routes[min(step, len(routes) - 1)]
@@ -78,7 +78,8 @@ if response != "":
 
     def check(label, result, *, accepted=False, attempts=3, retry=False, selected_workflow=workflow, inputs=()):
         route = workflow_route.replace(workflow, selected_workflow)
-        dispatch_args = ["--method", "POST", route + "/dispatches", "--raw-field", "ref=refs/heads/main"]
+        dispatch_args = ["--method", "POST", route + "/dispatches", "--field", "return_run_details=true",
+                         "--raw-field", "ref=refs/heads/main"]
         for value in inputs:
             key, body = value.split("=", 1)
             dispatch_args += ["--raw-field", f"inputs[{key}]={body}"]
