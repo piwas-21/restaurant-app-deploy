@@ -1003,20 +1003,39 @@ sed -e "s|__SLUG__|${SLUG}|g" \
 echo "==> Database (role + db on the shared postgres, idempotent)"
 PGUSER="$(grep '^POSTGRES_USER=' .env | cut -d= -f2- || true)"
 [[ -n "$PGUSER" ]] || { echo "ERROR: POSTGRES_USER not set in .env" >&2; exit 1; }
-psql_deploy() { $DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres "$@"; }
+psql_deploy() {
+  $DEPLOY_COMPOSE exec -T postgres psql -X -v ON_ERROR_STOP=1 \
+    -v "database=$REG_DB" -v "role=$REG_DB_ROLE" -U "$PGUSER" -d postgres "$@"
+}
 if [[ "${2:-}" == "--smoke-lease" ]]; then
   SMOKE_DB_PASSWORD="$TENANT_DB_PASSWORD" python3 ./provisioning-smoke-lease.py create-db "$SMOKE_LEASE_RUN" "$REG_DOMAIN"
 else
-  if psql_deploy -tAc "SELECT 1 FROM pg_roles WHERE rolname='${REG_DB_ROLE}'" | grep -q 1; then
+  if psql_deploy -tA <<'SQL' | grep -q 1
+SELECT 1 FROM pg_roles WHERE rolname = :'role';
+SQL
+  then
     echo "   keep: role ${REG_DB_ROLE} exists"
   else
-    psql_deploy -c "CREATE ROLE ${REG_DB_ROLE} LOGIN PASSWORD '${TENANT_DB_PASSWORD}'"
+    if ! TENANT_DB_PASSWORD="$TENANT_DB_PASSWORD" $DEPLOY_COMPOSE exec -T --env TENANT_DB_PASSWORD postgres \
+      psql -X -v ON_ERROR_STOP=1 -v "role=$REG_DB_ROLE" -U "$PGUSER" -d postgres 2>/dev/null <<'SQL'
+\getenv role_password TENANT_DB_PASSWORD
+CREATE ROLE :"role" LOGIN PASSWORD :'role_password';
+SQL
+    then
+      echo "ERROR: could not create the tenant database role" >&2
+      exit 1
+    fi
     echo "   created role ${REG_DB_ROLE}"
   fi
-  if psql_deploy -tAc "SELECT 1 FROM pg_database WHERE datname='${REG_DB}'" | grep -q 1; then
+  if psql_deploy -tA <<'SQL' | grep -q 1
+SELECT 1 FROM pg_database WHERE datname = :'database';
+SQL
+  then
     echo "   keep: database ${REG_DB} exists"
   else
-    psql_deploy -c "CREATE DATABASE ${REG_DB} OWNER ${REG_DB_ROLE}"
+    psql_deploy <<'SQL'
+CREATE DATABASE :"database" OWNER :"role";
+SQL
     echo "   created database ${REG_DB} (owner ${REG_DB_ROLE})"
   fi
 fi
@@ -1041,8 +1060,10 @@ echo "==> Database access (grant the tenant's own role, then revoke PUBLIC's)"
 # changed yet — the other order can strand a role that is not the database owner.
 # Every tenant created here IS its database's owner (CREATE DATABASE … OWNER above),
 # which is exactly why the wrong order would have looked safe indefinitely.
-psql_deploy -c "GRANT CONNECT ON DATABASE ${REG_DB} TO ${REG_DB_ROLE}"
-psql_deploy -c "REVOKE CONNECT ON DATABASE ${REG_DB} FROM PUBLIC"
+psql_deploy <<'SQL'
+GRANT CONNECT ON DATABASE :"database" TO :"role";
+REVOKE CONNECT ON DATABASE :"database" FROM PUBLIC;
+SQL
 echo "   ${REG_DB}: CONNECT is now ${REG_DB_ROLE} (+ superusers) only"
 
 echo "==> Pull images (project tenant-${SLUG})"

@@ -1150,6 +1150,8 @@ away is the founder copying two `gh workflow run` commands out of the PR body.
    Provisioning smoke dispatches the no-op `token-probe.yml` on frontend `main`.
    It reads the completed run by its returned ID and pins the smoke build to that
    run's SHA. The tenant build also uses its own returned run ID for verification.
+   The workflow uses REST version `2022-11-28` with boolean `return_run_details: true`.
+   GitHub returns the run ID and URLs in the HTTP 200 response.
    Smoke verifies the running image's full source revision under the provisioning lock.
    After changing the secret, run `token-check.yml` and `provisioning-smoke.yml`
    from `develop` while the frontend repository is private and confirm both succeed.

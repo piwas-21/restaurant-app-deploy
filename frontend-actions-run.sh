@@ -45,11 +45,13 @@ workflow_id="$(jq -er --arg path "$workflow_path" '
   | .id | select(type == "number" and . > 0 and . == floor)
 ' <<< "$metadata")" || fail "GitHub did not identify the expected active frontend workflow."
 
-# This API version returns the run ID only when return_run_details is true.
-# Refuse an empty response and only retry reads of the exact returned run.
+# gh api --field encodes true as a JSON boolean. With REST 2022-11-28, the
+# opt-in returns HTTP 200 with workflow_run_id, run_url and html_url. The
+# HTTP 204 response without run details cannot identify a run.
 dispatch="$(github_actions_api --method POST "$workflow_route/dispatches" \
   "${dispatch_fields[@]}")" ||
   fail "Cannot dispatch the frontend workflow. Verify the token has frontend Actions read/write."
+[[ -n "$dispatch" ]] || fail "GitHub returned no workflow run details for return_run_details=true."
 run_id="$(jq -er '.workflow_run_id | select(type == "number" and . > 0 and . == floor)' <<< "$dispatch")" ||
   fail "The frontend workflow dispatch did not return a valid run ID."
 run_route="repos/$FRONTEND_REPO/actions/runs/$run_id"

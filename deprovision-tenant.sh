@@ -153,16 +153,22 @@ elif $DROP_DB; then
   # would be indistinguishable from "database does not exist" below and the
   # drop would be silently skipped while reporting success.
   $DEPLOY_COMPOSE exec -T postgres psql -U "$PGUSER" -d postgres -c 'SELECT 1' >/dev/null
-  db_exists="$($DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres \
-    -tAc "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname='${REG_DB}')")"
+  db_exists="$($DEPLOY_COMPOSE exec -T postgres psql -X -v ON_ERROR_STOP=1 -v "database=$REG_DB" \
+    -U "$PGUSER" -d postgres -tA <<'SQL'
+SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'database');
+SQL
+)"
   if [[ "$db_exists" == t ]]; then
     # Refuse to drop a database we did not just archive. The archive step above already
     # failed loudly if it could not dump, so reaching here without a ref means something
     # subtler went wrong — and "we dropped it, but the backup is missing" is the one
     # outcome this script must never produce.
     $NO_ARCHIVE || [[ -n "$ARCHIVE_REF" ]] || { echo "ERROR: no archive was recorded — refusing to drop ${REG_DB}" >&2; exit 1; }
-    $DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres \
-      -c "DROP DATABASE ${REG_DB}" -c "DROP ROLE IF EXISTS ${REG_DB_ROLE}"
+    $DEPLOY_COMPOSE exec -T postgres psql -X -v ON_ERROR_STOP=1 \
+      -v "database=$REG_DB" -v "role=$REG_DB_ROLE" -U "$PGUSER" -d postgres <<'SQL'
+DROP DATABASE :"database";
+DROP ROLE IF EXISTS :"role";
+SQL
     echo "   dropped database + role"
   elif [[ "$db_exists" != f ]]; then
     echo "ERROR: could not determine whether the tenant database exists" >&2
