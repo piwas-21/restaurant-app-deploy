@@ -73,6 +73,7 @@ env:
   # MODULES does — and it is asserted against the container env rather than an endpoint,
   # because nothing serves this one over HTTP (GAP-2 S9).
   LANGUAGES: en
+  GUEST_LOCALE: en
   FRONTEND_REPO: piwas-21/restaurant-app-frontend
   FRONTEND_REF: main
   PROBE_WAIT_SECS: "120"
@@ -199,6 +200,10 @@ jobs:
       group: provision-tenant
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
       - name: Configure SSH (pinned host key)
         env:
           STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
@@ -255,12 +260,16 @@ jobs:
             sleep 5
           done
 
-          # 1. It serves, on its own certificate.
-          for path in / /menu /auth/login /forgot-password /api/health; do
-            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "https://${DOMAIN}${path}" || true)"
-            echo "  ${path} -> ${code}"
-            [ "$code" = "200" ] || note "${path} returned ${code}, expected 200"
+          # 1. Each guest page redirects once to its canonical locale route on
+          # this tenant, which must serve directly. The health API stays unlocalized.
+          for path in / /menu /auth/login /forgot-password; do
+            if ! bash ./smoke-guest-route.sh "$path"; then
+              note "${path} did not serve its expected locale route"
+            fi
           done
+          code="$(curl -q -s -o /dev/null -w '%{http_code}' --max-time 20 "https://${DOMAIN}/api/health" || true)"
+          echo "  /api/health -> ${code}"
+          [ "$code" = "200" ] || note "/api/health returned ${code}, expected direct 200"
 
           # Responses are fetched to a FILE and parsed from it, never piped into an
           # interpreter. Two reasons, and only the second one is about Sonar S8482:
