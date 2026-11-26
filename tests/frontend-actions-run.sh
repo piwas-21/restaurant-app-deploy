@@ -153,9 +153,11 @@ with TemporaryDirectory() as directory:
                  "STAGING_USER": "fixture", "STAGING_HOST": "host", "SLUG": "smoke"},
         )
         assert response.returncode == expected
-destroy = smoke.split("      - name: Destroy the tenant", 1)[1].split("        env:", 1)[0]
-assert "always() && steps.fixture.outcome == 'success'" in destroy
+destroy = smoke.split("      - name: Destroy the leased fixture", 1)[1].split("  # Its own job", 1)[0]
+assert "always() &&" in destroy
 for attempted in ("success", "failure", "cancelled"):
     assert f"steps.provision.outcome == '{attempted}'" in destroy
+assert "./provisioning-smoke-lease.py teardown" in destroy
+assert "deprovision-tenant.sh" not in destroy
 print("ok - probe, source pin/readback, cache, lease and teardown are wired into both workflows")
 PY

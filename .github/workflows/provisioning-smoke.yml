@@ -29,11 +29,10 @@ run-name: provisioning-smoke ${{ github.event_name }}
 # SAFETY, in order of how badly each would go wrong:
 #   1. The slug is HARD-CODED. There is no input, so there is no untrusted-slug class and
 #      no way to point this at a real tenant.
-#   2. It refuses to run unless the on-box registry entry still says `status: retired`.
-#      If someone flips it to `provisioning` the chain owns the slug, and two things
-#      provisioning the same tenant is how you get a half-built one.
-#   3. Teardown still runs after a failed provision or verification once this run
-#      verified the fixture was retired and empty and started provisioning it.
+#   2. The on-box lease controller requires the exact retired registry entry and
+#      proves the fixture's database, role, routes, directory and Docker resources are absent.
+#   3. Teardown after any attempted provision requires this run's lease and the
+#      same registry and resource ownership observed after provisioning.
 #   4. Concurrency group is SHARED with provision-tenant.yml and the chain, so this can
 #      never touch the box's Caddy/compose while a real provision is in flight. It is held
 #      by the `smoke` JOB only — the image build deliberately runs outside it, because
@@ -74,7 +73,6 @@ env:
   # MODULES does — and it is asserted against the container env rather than an endpoint,
   # because nothing serves this one over HTTP (GAP-2 S9).
   LANGUAGES: en
-  EXPECTED_STATUS: retired
   FRONTEND_REPO: piwas-21/restaurant-app-frontend
   FRONTEND_REF: main
   PROBE_WAIT_SECS: "120"
@@ -212,56 +210,19 @@ jobs:
           printf '%s\n' "$STAGING_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Refuse if the fixture is not inert
-        id: fixture
-        env:
-          STAGING_USER: ${{ secrets.STAGING_USER }}
-          STAGING_HOST: ${{ secrets.STAGING_HOST }}
-        run: |
-          set -euo pipefail
-          ssh_box() {
-            ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
-              -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
-              -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" "$@"
-          }
-          # Read the status off the BOX's registry, not this checkout: the box's copy is
-          # the one provision-tenant.sh reads, and it is the one the chain would have
-          # acted on. Asking the repo would answer a different question.
-          #
-          # Fetched, then parsed HERE rather than parsed over SSH. A python snippet
-          # nested inside a remote command string is three layers of quoting deep, and
-          # its failure mode is a mangled script that prints nothing — which this guard
-          # would read as a status mismatch and report as entirely the wrong problem.
-          ssh_box "cat /opt/rumi/deploy/tenants/registry.yml" > /tmp/box-registry.yml
-          status="$(python3 -c 'import os,yaml; r=yaml.safe_load(open("/tmp/box-registry.yml")) or {}; t=(r.get("tenants") or {}).get(os.environ["SLUG"]); print(t.get("status","NO-STATUS") if t else "MISSING")')"
-          echo "on-box status for '${SLUG}': ${status}"
-          if [ "$status" != "$EXPECTED_STATUS" ]; then
-            echo "::error::registry entry '${SLUG}' has status '${status}', expected '${EXPECTED_STATUS}'."
-            echo "::error::Refusing to run. 'provisioning' means the merge chain owns this slug and may be mid-flight;"
-            echo "::error::anything else means the fixture was repurposed. Neither is safe to stand up from here."
-            exit 1
-          fi
-          # Nothing may be left over from a previous run — a surviving marker or tenant
-          # dir means the last teardown did not finish, and provisioning on top of it
-          # would test a re-provision rather than a first provision.
-          leftovers="$(ssh_box "ls -d /opt/rumi/tenants/${SLUG} 2>/dev/null || true")"
-          if [ -n "$leftovers" ]; then
-            echo "::error::/opt/rumi/tenants/${SLUG} still exists — a previous run did not tear down."
-            echo "::error::Clear it with: ./deprovision-tenant.sh ${SLUG} --drop-db --purge --no-archive"
-            exit 1
-          fi
-
-      - name: Provision on the box
+      - name: Lease and provision the disposable fixture
         id: provision
         env:
           STAGING_USER: ${{ secrets.STAGING_USER }}
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
         run: |
           set -euo pipefail
+          attempt="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$attempt" =~ ^[1-9][0-9]*-[1-9][0-9]*$ && "$DOMAIN" =~ ^smoke([.][a-z0-9-]+)+$ ]]
           ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
             -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" \
-            "cd /opt/rumi/deploy && ./provision-tenant.sh '${SLUG}'"
+            "cd /opt/rumi/deploy && python3 ./provisioning-smoke-lease.py provision '$attempt' '$DOMAIN'"
 
       - name: Verify the running frontend image revision
         env:
@@ -448,45 +409,21 @@ jobs:
           fi
           echo "the wall-clock key reached the container"
 
-      - name: Destroy the tenant
+      - name: Destroy the leased fixture and verify absence
         if: >-
-          always() && steps.fixture.outcome == 'success' &&
-          (steps.provision.outcome == 'success' || steps.provision.outcome == 'failure' ||
+          always() && (steps.provision.outcome == 'success' || steps.provision.outcome == 'failure' ||
           steps.provision.outcome == 'cancelled')
         env:
           STAGING_USER: ${{ secrets.STAGING_USER }}
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
         run: |
           set -euo pipefail
-          # Provisioning can fail after creating resources. Clean up only after this
-          # run proved the fixture was retired and empty and attempted provisioning.
-          #
-          # `--no-archive` because a teardown now files a long-retention archive of the
-          # tenant it destroys, and this tenant is a robot: 52 archives a year of
-          # synthetic data, sitting for two years in the same place a departed customer's
-          # data does, and reported to the owner as if it were one.
+          attempt="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$attempt" =~ ^[1-9][0-9]*-[1-9][0-9]*$ && "$DOMAIN" =~ ^smoke([.][a-z0-9-]+)+$ ]]
           ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
             -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" \
-            "cd /opt/rumi/deploy && ./deprovision-tenant.sh '${SLUG}' --drop-db --purge --no-archive"
-
-      - name: Confirm nothing was left behind
-        if: always()
-        env:
-          STAGING_USER: ${{ secrets.STAGING_USER }}
-          STAGING_HOST: ${{ secrets.STAGING_HOST }}
-        run: |
-          set -euo pipefail
-          left="$(ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes \
-            -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes \
-            -o ConnectTimeout=15 "${STAGING_USER}@${STAGING_HOST}" \
-            "ls -d /opt/rumi/tenants/${SLUG} 2>/dev/null; docker ps -a --format '{{.Names}}' | grep '${SLUG}' || true")"
-          if [ -n "$left" ]; then
-            echo "::error::teardown incomplete, still present:"
-            echo "$left"
-            exit 1
-          fi
-          echo "box is clean"
+            "cd /opt/rumi/deploy && python3 ./provisioning-smoke-lease.py teardown '$attempt' '$DOMAIN'"
 
   # Its own job, so a failure in EITHER job is reported. It used to be a step inside the
   # single smoke job; once the image build moved out, a build failure would have gone to
@@ -517,12 +454,12 @@ jobs:
             "- slug: \`${SLUG}\` (${DOMAIN})" \
             "" \
             "If the failed job is \`image\`, nothing was provisioned and the box was never" \
-            "touched — the tenant image build in the frontend repo is what broke." \
+            "touched. Read the frontend revision probe or build error in that job." \
             "" \
-            "The run cleans up after attempting to provision the verified fixture." \
-            "Read 'Confirm nothing was left behind' in the run log. Before manual cleanup," \
-            "confirm the registry still marks the slug retired and identify the resources" \
-            "as belonging to a smoke run.")"
+            "The run only cleans up resources that still match its on-box lease." \
+            "Read 'Destroy the leased fixture and verify absence' in the run log." \
+            "If custody was refused, inspect the private staging lease and the registry" \
+            "before considering manual cleanup.")"
           existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
                         --search "\"$title\" in:title" --json number --jq '.[0].number // empty' || true)"
           if [ -n "$existing" ]; then

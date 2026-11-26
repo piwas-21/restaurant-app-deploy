@@ -5,7 +5,7 @@
 #   ./deprovision-tenant.sh <slug>            # stop traffic + containers; keep volumes, DB, files
 #   ./deprovision-tenant.sh <slug> --drop-db  # + pg_dump backup, then DROP DATABASE + ROLE
 #   ./deprovision-tenant.sh <slug> --purge    # + remove volumes and /opt/rumi/tenants/<slug>
-#   ./deprovision-tenant.sh <slug> --drop-db --no-archive   # TEST FIXTURES ONLY
+#   The staging smoke controller is the only caller allowed to skip archiving.
 #
 # Order matters: the Caddy block goes first (traffic stops), then containers,
 # then (optionally) data. Before ANY data is destroyed the tenant is archived by
@@ -24,7 +24,7 @@ cd "$(dirname "$0")"
 SLUG="${1:?usage: $0 <slug> [--drop-db] [--purge]}"
 [[ "$SLUG" =~ ^[a-z0-9][a-z0-9-]{1,30}$ ]] || { echo "ERROR: slug must be lowercase [a-z0-9-], 2-31 chars" >&2; exit 2; }
 shift || true
-DROP_DB=false; PURGE=false; NO_ARCHIVE=false
+DROP_DB=false; PURGE=false; NO_ARCHIVE=false; SMOKE_LEASE=false
 for a in "$@"; do
   case "$a" in
     --drop-db) DROP_DB=true ;;
@@ -34,9 +34,17 @@ for a in "$@"; do
     # the archive's two-year horizon and put them in front of the owner as if they were
     # a customer's. A real tenant must never be torn down with this flag.
     --no-archive) NO_ARCHIVE=true ;;
+    --smoke-lease) SMOKE_LEASE=true ;;
     *) echo "ERROR: unknown flag '$a'" >&2; exit 2 ;;
   esac
 done
+if $NO_ARCHIVE || $SMOKE_LEASE; then
+  if [[ "$SLUG" != smoke || ! "${SMOKE_REGISTRY_SHA:-}" =~ ^[a-f0-9]{64}$ ]] ||
+    ! { $NO_ARCHIVE && $SMOKE_LEASE && $DROP_DB && $PURGE; }; then
+    echo "ERROR: archive bypass requires the staging smoke lease" >&2
+    exit 2
+  fi
+fi
 
 REGISTRY="tenants/registry.yml"
 TENANT_DIR="/opt/rumi/tenants/${SLUG}"
@@ -48,21 +56,29 @@ echo "==> Preflight"
 BOX_ROLE="$(grep -E '^BOX_ROLE=' .env | cut -d= -f2- || true)"
 [[ -n "$BOX_ROLE" ]] || { echo "ERROR: BOX_ROLE not set in the box .env" >&2; exit 1; }
 
-eval "$(python3 - "$SLUG" <<'PY'
-import sys, yaml, shlex
+REGISTRY_SETTINGS="$(python3 - "$SLUG" "$SMOKE_LEASE" <<'PY'
+import sys, yaml, shlex, runpy
 slug = sys.argv[1]
-with open("tenants/registry.yml") as f:
-    reg = yaml.safe_load(f)
+with open("tenants/registry.yml", "rb") as f:
+    raw = f.read()
+if sys.argv[2] == "true":
+    runpy.run_path("provisioning-smoke-lease.py")["verify_child_registry"](raw, provisioning=False)
+reg = yaml.safe_load(raw)
 t = (reg.get("tenants") or {}).get(slug)
 if not t:
     print(f"echo 'ERROR: tenant {slug} not found in tenants/registry.yml'; exit 1")
     sys.exit(0)
-for k in ("managed", "box", "db", "db_role"):
+for k in ("managed", "box", "db", "db_role", "compose_project"):
     print(f"REG_{k.upper()}={shlex.quote(str(t.get(k, '')))}")
 PY
-)"
+)" || exit 1
+eval "$REGISTRY_SETTINGS"
 [[ "$REG_MANAGED" == "scripts" ]] || { echo "ERROR: tenant '$SLUG' is managed:'$REG_MANAGED' — refusing (ADR-006 protects tenant 1)" >&2; exit 1; }
 [[ "$REG_BOX" == "$BOX_ROLE" ]] || { echo "ERROR: tenant '$SLUG' belongs on box '$REG_BOX', this box is '$BOX_ROLE'" >&2; exit 1; }
+tenant_compose=(docker compose)
+if $SMOKE_LEASE; then
+  tenant_compose+=(--project-name "$REG_COMPOSE_PROJECT")
+fi
 
 echo "==> Remove Caddy site block (stops public traffic)"
 if [[ -f "caddy-tenants/${SLUG}.caddy" ]]; then
@@ -79,10 +95,10 @@ fi
 echo "==> Stop tenant containers"
 if [[ -f "$TENANT_DIR/docker-compose.yml" ]]; then
   if $PURGE; then
-    (cd "$TENANT_DIR" && docker compose down --volumes --remove-orphans)
+    (cd "$TENANT_DIR" && "${tenant_compose[@]}" down --volumes --remove-orphans)
     echo "   down + volumes removed"
   else
-    (cd "$TENANT_DIR" && docker compose down --remove-orphans)
+    (cd "$TENANT_DIR" && "${tenant_compose[@]}" down --remove-orphans)
     echo "   down (volumes kept — pass --purge to remove)"
   fi
 else
@@ -123,7 +139,9 @@ if $DROP_DB; then
   # would be indistinguishable from "database does not exist" below and the
   # drop would be silently skipped while reporting success.
   $DEPLOY_COMPOSE exec -T postgres psql -U "$PGUSER" -d postgres -c 'SELECT 1' >/dev/null
-  if $DEPLOY_COMPOSE exec -T postgres psql -U "$PGUSER" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${REG_DB}'" | grep -q 1; then
+  db_exists="$($DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres \
+    -tAc "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname='${REG_DB}')")"
+  if [[ "$db_exists" == t ]]; then
     # Refuse to drop a database we did not just archive. The archive step above already
     # failed loudly if it could not dump, so reaching here without a ref means something
     # subtler went wrong — and "we dropped it, but the backup is missing" is the one
@@ -132,6 +150,13 @@ if $DROP_DB; then
     $DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres \
       -c "DROP DATABASE ${REG_DB}" -c "DROP ROLE IF EXISTS ${REG_DB_ROLE}"
     echo "   dropped database + role"
+  elif [[ "$db_exists" != f ]]; then
+    echo "ERROR: could not determine whether the tenant database exists" >&2
+    exit 1
+  elif $SMOKE_LEASE; then
+    # A failed provision can create the leased role before inserting its database.
+    $DEPLOY_COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d postgres \
+      -c "DROP ROLE IF EXISTS ${REG_DB_ROLE}"
   else
     echo "   skip: database ${REG_DB} does not exist"
   fi

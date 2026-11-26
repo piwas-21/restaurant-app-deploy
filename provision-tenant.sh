@@ -35,7 +35,13 @@ SLUG="${1:?usage: $0 <slug>   (a tenant key in tenants/registry.yml)}"
 if [[ "${2:-}" == "--runtime-branding-only" ]]; then
   exec python3 ./tenants/render-runtime-branding.py "$SLUG" "${@:3}"
 fi
-[[ $# -eq 1 ]] || { echo "ERROR: unknown provisioning mode" >&2; exit 2; }
+if [[ "${2:-}" == "--smoke-lease" ]]; then
+  [[ $# -eq 2 && "$SLUG" == smoke && "${SMOKE_REGISTRY_SHA:-}" =~ ^[a-f0-9]{64}$ ]] ||
+    { echo "ERROR: missing smoke lease registry identity" >&2; exit 2; }
+elif [[ $# -ne 1 || "$SLUG" == smoke ]]; then
+  echo "ERROR: unknown provisioning mode or smoke fixture without its controller" >&2
+  exit 2
+fi
 # shellcheck source=tenant-feature-flags.sh
 source ./tenant-feature-flags.sh
 
@@ -70,11 +76,14 @@ BOX_STRIPE_KEY="$(grep -E '^STRIPE_PLATFORM_API_KEY=' .env | cut -d= -f2- || tru
 PLATFORM_MAIL_DOMAIN="$(grep -E '^PLATFORM_MAIL_DOMAIN=' .env | cut -d= -f2- | tr -d '"'"'"'' || true)"
 
 # Read the tenant's registry entry into REG_* shell vars (lists -> csv).
-eval "$(python3 - "$SLUG" <<'PY'
-import sys, yaml, shlex
+REGISTRY_SETTINGS="$(python3 - "$SLUG" "${2:-}" <<'PY'
+import sys, yaml, shlex, runpy
 slug = sys.argv[1]
-with open("tenants/registry.yml") as f:
-    reg = yaml.safe_load(f)
+with open("tenants/registry.yml", "rb") as f:
+    raw = f.read()
+if sys.argv[2] == "--smoke-lease":
+    runpy.run_path("provisioning-smoke-lease.py")["verify_child_registry"](raw, provisioning=True)
+reg = yaml.safe_load(raw)
 t = (reg.get("tenants") or {}).get(slug)
 if not t:
     print(f"echo 'ERROR: tenant {slug} not found in tenants/registry.yml'; exit 1")
@@ -90,7 +99,8 @@ for k in ("name", "status", "managed", "box", "domain", "domain_mode",
         v = ",".join(map(str, v))
     print(f"REG_{k.upper()}={shlex.quote(str(v))}")
 PY
-)"
+)" || exit 1
+eval "$REGISTRY_SETTINGS"
 
 [[ "$REG_MANAGED" == "scripts" ]] || { echo "ERROR: tenant '$SLUG' is managed:'$REG_MANAGED' — this script only touches managed:scripts tenants (ADR-006 protects tenant 1)" >&2; exit 1; }
 [[ "$REG_BOX" == "$BOX_ROLE" ]] || { echo "ERROR: tenant '$SLUG' belongs on box '$REG_BOX' but this box is '$BOX_ROLE'" >&2; exit 1; }
