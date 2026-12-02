@@ -1827,6 +1827,40 @@ disagree — see [rotate-secrets.md](docs/runbooks/rotate-secrets.md).
 The companion is a **freshness readout** on the founder's `/admin`, so a reader can see when
 each sweep last actually ran: piwas-21/sofra#209.
 
+### Weekly provisioning and token-check evidence
+
+`check-actions-freshness.py` runs outside GitHub Actions and reads the latest
+completed **scheduled** run of `provisioning-smoke.yml` and `token-check.yml`.
+A successful manual run can diagnose an incident. The monitor still waits for
+a successful scheduled run to confirm recovery.
+
+Use a separate fine-grained GitHub credential restricted to this repository
+with **Actions: read**. Store it in `/opt/rumi/.deploy-actions-read-token`,
+owned by the staging-box cron user with mode 0600. An off-runner scheduler with a monitored alert channel can also call the script.
+
+```sh
+python3 /opt/rumi/deploy/check-actions-freshness.py \
+  --token-file /opt/rumi/.deploy-actions-read-token
+```
+
+A fresh result requires the expected probe job to have executed and passed
+in the last eight days. `MISSED` means a recent scheduled run completed with
+no runner steps. Check that run's annotations for billing or queue errors.
+`FAILED` means runner steps executed and the workflow ended unsuccessfully.
+`STALE` means there is no completed run within the window, and `UNAVAILABLE`
+means the monitor could not verify the evidence. The checker exits nonzero
+for all four conditions and prints the run link when one is available.
+
+If the staging-box crontab has verified mail delivery, add a daily entry like
+the one below. Healthy output goes to syslog and exceptions go to the
+crontab's operator mailbox. Verify that mailbox receives a controlled failing
+result before relying on the entry. If cron mail is unavailable, route its
+nonzero result through an existing off-runner alert channel.
+
+```cron
+23 18 * * * snapshot=$(python3 /opt/rumi/deploy/check-actions-freshness.py --token-file /opt/rumi/.deploy-actions-read-token 2>&1) && logger -t deploy-actions-freshness "$snapshot" || echo "$snapshot"
+```
+
 <a name="backups"></a>
 
 ## Backups & restore
