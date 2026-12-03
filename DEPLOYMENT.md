@@ -146,6 +146,51 @@ site-address note above.
 `STAGING_*` repository secrets. Use `workflow_dispatch` for an explicit
 re-sync.
 
+### Classic staging hostname overlap
+
+Use `app-staging.sofrapiwas.com` as a second address for Classic staging.
+The staging control plane keeps `staging.sofrapiwas.com`. Before enabling the
+alias, verify its authoritative and public DNS records point to the staging
+box and that no tenant or control-plane site owns the name.
+
+1. Sync the released configuration to the staging box. Keep
+   `STAGING_DOMAIN=staging.fooderist.com` and set
+   `STAGING_APP_ALIAS=app-staging.sofrapiwas.com` in the staging-box `.env`.
+   Allow both exact HTTPS origins in the staging backend's CORS settings.
+2. On the staging box, validate the Compose configuration and the candidate
+   Caddyfile with the staging environment. Recreate Caddy to pick up the
+   environment and replaced bind-mounted file. Keep the current frontend
+   image and the existing staging provider routes in service during this step.
+
+   ```sh
+   docker compose -f docker-compose.prod.yml config --quiet
+   docker compose -f docker-compose.prod.yml run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+   docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate caddy
+   ```
+
+3. From outside the box, verify trusted TLS and health on both origins, and
+   compare the frontend and backend commits from `/api/frontend/version`.
+   Confirm the alias serves `X-Robots-Tag: noindex, nofollow, noarchive`.
+   Check uploads and SSE, the `/dev-portal` authentication challenge, and that
+   both the control-plane staging and Demo hosts still serve their workloads.
+
+   ```sh
+   ./verify-env.sh staging
+   ./verify-env.sh https://app-staging.sofrapiwas.com
+   ```
+
+The overlap does not change the frontend build's primary origin. Before
+changing `STAGING_PUBLIC_URL` and rebuilding the staging image, save the prior
+image digest, add the Google OAuth authorized origin, and verify sign-in,
+checkout callbacks, email links and E2E credentials on the new hostname.
+Check existing Stripe or other provider deliveries before changing webhook
+endpoints. Keep the old API route available during provider migration and
+verify the printer staging connection before retiring the legacy hostname.
+
+To roll back the alias before rebaking the frontend, clear `STAGING_APP_ALIAS`
+and recreate only Caddy on staging. Re-run the legacy health check. Retain the
+legacy DNS and provider endpoints throughout the overlap.
+
 ### Sofra marketing site (staging box only)
 
 The staging box also serves the Sofra landing page (`https://sofrapiwas.com`,

@@ -47,6 +47,8 @@ services:
       # ./Caddyfile never references this var, so the value passed on the prod box is
       # simply unused — harmless.
       STAGING_DOMAIN: "${STAGING_DOMAIN:-staging.fooderist.com}"
+      # Optional second Classic staging address. Prod's Caddyfile ignores it.
+      STAGING_APP_ALIAS: "${STAGING_APP_ALIAS:-}"
       # Sofra landing-page site addresses for Caddyfile.staging ({$SOFRA_DOMAIN} /
       # {$SOFRA_WWW_DOMAIN}). Defaults use an http:// scheme on purpose: a box that
       # doesn't set them still parses the Caddyfile and never attempts a Let's

@@ -10,10 +10,12 @@
 # (*.megasrv.de) is NOT such a name — we cannot serve a challenge in the provider's
 # zone, so Caddy holds no certificate, that host never becomes a site address here,
 # and any HTTPS request for it dies with `tlsv1 alert internal error` (deploy #146).
-# To move to a SaaS brand domain later, just set STAGING_DOMAIN in the box's .env —
-# no edit to this file.
+# Keep the current site address while the optional Sofra alias is introduced.
+# Both addresses use the same Classic staging services.
 
-{$STAGING_DOMAIN} {
+{$STAGING_DOMAIN} {$STAGING_APP_ALIAS} {
+	@stagingAlias not host {$STAGING_DOMAIN}
+	header @stagingAlias X-Robots-Tag "noindex, nofollow, noarchive"
 	encode zstd gzip
 
 	# Uploaded product/category images — served straight off the backend's volume.
