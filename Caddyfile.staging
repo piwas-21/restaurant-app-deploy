@@ -1,7 +1,7 @@
 # RUMI STAGING reverse proxy — automatic HTTPS via Let's Encrypt.
 # Mounted on the staging box only (CADDYFILE=./Caddyfile.staging in that box's .env;
-# see docker-compose.prod.yml). Routing mirrors the prod Caddyfile exactly so staging
-# is a faithful rehearsal of prod — the ONLY difference is the site address.
+# see docker-compose.prod.yml). Classic staging uses the same service routes
+# as production and can verify edge policy changes before wider rollout.
 #
 # Host: {$STAGING_DOMAIN} is injected from the staging box's .env via the caddy
 # service in docker-compose.prod.yml (default = staging.fooderist.com). It must be a
@@ -16,6 +16,8 @@
 {$STAGING_DOMAIN} {$STAGING_APP_ALIAS} {
 	@stagingAlias not host {$STAGING_DOMAIN}
 	header @stagingAlias X-Robots-Tag "noindex, nofollow, noarchive"
+	# Match the frontend policy on responses from the backend and file server.
+	header ?Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
 	encode zstd gzip
 
 	# Uploaded product/category images — served straight off the backend's volume.

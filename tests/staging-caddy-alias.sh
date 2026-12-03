@@ -51,16 +51,29 @@ jq -en --arg legacy "$legacy" --arg alias "$alias_host" \
       .match == [{"not": [{"host": [$legacy]}]}] and
         any(.handle[]?; .handler == "headers"
           and .response.set["X-Robots-Tag"] == ["noindex, nofollow, noarchive"]);
+    def hsts_writers:
+      [.. | objects | select(.handler? == "headers"
+        and (.response.set // {} | has("Strict-Transport-Security")))];
+    def hsts_default:
+      hsts_writers | length == 1 and
+        .[0].response.require.headers == {"Strict-Transport-Security": null} and
+        .[0].response.set["Strict-Transport-Security"] ==
+          ["max-age=63072000; includeSubDomains; preload"];
     ($disabled | https_site($legacy) | routes) as $old |
     ($enabled | https_site($legacy)) as $shared |
     ($shared | routes) as $current |
+    ($current | map(has("group")) | index(true)) as $first_handler |
     ($disabled | sites(":443") | host($alias) | length == 0) and
     ($disabled | sites(":80") | length == 0) and
     ($enabled | https_site($alias)) == $shared and
     ($enabled | https_site("staging.sofrapiwas.com")) != $shared and
     ($current | length > 0) and
     (($old | normalize_groups) == ($current | normalize_groups)) and
-    ($current | any(.[]; noindex_on_alias))
+    ($current | any(.[]; noindex_on_alias)) and
+    ($current | hsts_default) and
+    ($first_handler != null and ($current[:$first_handler] | hsts_default)) and
+    ($enabled | https_site("staging.sofrapiwas.com") | hsts_writers | length == 0) and
+    ($enabled | https_site("sofrapiwas.com") | hsts_writers | length == 0)
   ' >/dev/null
 
-echo 'Classic staging alias is absent when unset and shares the legacy HTTPS routes when enabled'
+echo 'Classic staging shares the alias routes and defaults HSTS only when the response has no policy'
