@@ -1626,6 +1626,41 @@ The `dozzle-users.yml` file **must exist before** the stack starts — otherwise
 creates a directory at that bind-mount path and Dozzle fails to read users. See
 `dozzle-users.example.yml` for the schema.
 
+### Application log rotation
+
+Primary and managed tenant apps use `json-file` for both Docker logs and Dozzle.
+Budget about 3 GB per backend (`128m` × `24`) and 30 MB per frontend (`10m` × `3`).
+Size-based rotation evicts the oldest files as each container reaches its limit.
+Use the tenant count and these budgets to check the Docker filesystem's available
+space before rolling out. Retained time varies with log volume and container replacement.
+[Docker logging driver documentation](https://docs.docker.com/engine/logging/drivers/json-file/)
+
+Schedule the first staging rollout before the next full-stack app deployment.
+After the config sync, use the normal pinned-image procedure and deployment lock
+to recreate a single staging app service, then verify its served revision and
+health. Docker applies logging options when it creates a container. A full-stack
+run of `deploy.sh` can apply both changed app service definitions.
+
+Check the current container's logging metadata after the rollout. For a managed
+tenant, use its Compose project, generated file and slug-suffixed service name.
+
+```bash
+container=$(docker compose -f docker-compose.prod.yml ps -q backend)
+docker inspect --format '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$container"
+# Backend should report json-file 128m 24, frontend json-file 10m 3.
+```
+
+The managed template applies during provisioning. Schedule existing tenants
+individually through the approved tenant reprovision procedure so their generated
+Compose files receive the policy. Image refreshes use the already generated files.
+Confirm effective logging options, served revision and health before proceeding
+to another tenant.
+
+For checkout retirement observations, record the container start and the retained
+observation interval with the classified event counts. Close each interval before
+container replacement and preserve only aggregate counts and timestamps.
+[Backend checkout observation issue](https://github.com/piwas-21/restaurant-app-backend/issues/159)
+
 ### Adding another operator
 
 The `generate` command above always emits a **complete** `users:` document for exactly

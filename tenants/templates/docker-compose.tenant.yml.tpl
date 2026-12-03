@@ -27,6 +27,9 @@ services:
     image: ghcr.io/piwas-21/restaurant-app-backend:${BACKEND_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "128m", max-file: "24"}
     mem_limit: 1g
     cpus: 2.0
     environment:
@@ -221,6 +224,9 @@ services:
     image: ghcr.io/piwas-21/restaurant-app-frontend:${FRONTEND_TAG:?FRONTEND_TAG must be set in the tenant .env}
     pull_policy: always
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
     mem_limit: 512m
     cpus: 1.0
     depends_on:
