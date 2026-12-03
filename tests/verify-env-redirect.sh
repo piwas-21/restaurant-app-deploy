@@ -35,7 +35,7 @@ grep -Fxq 'https://staging.fooderist.com/en' "$REQUEST_LOG"
 
 : > "$REQUEST_LOG"
 FRONT_STATUS=200 "$root/verify-env.sh" prod >/dev/null
-test "$(wc -l < "$REQUEST_LOG")" -eq 3
+[[ "$(wc -l < "$REQUEST_LOG")" -eq 3 ]]
 
 for redirect in https://unrelated.example/en https://staging.fooderist.com.evil.example/en https://staging.fooderist.com/admin/dashboard; do
   : > "$REQUEST_LOG"
@@ -55,7 +55,7 @@ for status in 307 500; do
     echo "Accepted locale target HTTP $status" >&2
     exit 1
   fi
-  test "$(grep -Fxc 'https://staging.fooderist.com/en' "$REQUEST_LOG")" -eq 1
+  [[ "$(grep -Fxc 'https://staging.fooderist.com/en' "$REQUEST_LOG")" -eq 1 ]]
 done
 
 if HEALTH_STATUS=503 "$root/verify-env.sh" staging; then

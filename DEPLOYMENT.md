@@ -1881,15 +1881,15 @@ a successful scheduled run to confirm recovery.
 
 Use a separate fine-grained GitHub credential restricted to this repository
 with **Actions: read**. Store it in `/opt/rumi/.deploy-actions-read-token`,
-owned by the staging-box cron user with mode 0600. Pass the HTTPS GitHub API
-origin explicitly. The checker validates it before reading the credential
-and treats redirects as unavailable evidence. An off-runner scheduler with
-a monitored alert channel can also call the script.
+owned by the staging-box cron user with mode 0600. Redirect the file into
+standard input and pass the HTTPS GitHub API origin explicitly. The checker
+validates the origin before reading the credential and treats redirects as
+unavailable evidence. An off-runner scheduler with a monitored alert channel
+can also call the script.
 
 ```sh
 python3 /opt/rumi/deploy/check-actions-freshness.py \
-  --api-origin https://api.github.com \
-  --token-file /opt/rumi/.deploy-actions-read-token
+  --api-origin https://api.github.com < /opt/rumi/.deploy-actions-read-token
 ```
 
 A fresh result requires the expected probe job to have executed and passed
@@ -1907,7 +1907,7 @@ result before relying on the entry. If cron mail is unavailable, route its
 nonzero result through an existing off-runner alert channel.
 
 ```cron
-23 18 * * * snapshot=$(python3 /opt/rumi/deploy/check-actions-freshness.py --api-origin https://api.github.com --token-file /opt/rumi/.deploy-actions-read-token 2>&1) && logger -t deploy-actions-freshness "$snapshot" || echo "$snapshot"
+23 18 * * * snapshot=$(python3 /opt/rumi/deploy/check-actions-freshness.py --api-origin https://api.github.com 2>&1 < /opt/rumi/.deploy-actions-read-token) && logger -t deploy-actions-freshness "$snapshot" || echo "$snapshot"
 ```
 
 <a name="backups"></a>

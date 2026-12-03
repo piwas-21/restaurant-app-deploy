@@ -7,8 +7,10 @@ import argparse
 from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
+import os
 import runpy
 import sys
+from tempfile import TemporaryFile
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlunsplit
@@ -59,14 +61,13 @@ class CheckTrustedApi(unittest.TestCase):
     def test_bad_origin_is_rejected_before_credentials_or_network(self):
         main = checker["main"]
         untrusted = urlunsplit(("https", "example.invalid", "", "", ""))
-        args = ["checker", "--api-origin", untrusted, "--token-file", "unused"]
+        args = ["checker", "--api-origin", untrusted]
         with patch.object(sys, "argv", args), redirect_stderr(StringIO()), \
-                patch.object(checker["Path"], "is_file") as open_token, \
-                patch.dict(main.__globals__, api_client=Mock()) as globals_:
+                patch.dict(main.__globals__, api_client=Mock(), read_token=Mock()) as globals_:
             with self.assertRaises(SystemExit) as failure:
                 main()
             self.assertEqual(failure.exception.code, 2)
-            open_token.assert_not_called()
+            globals_["read_token"].assert_not_called()
             globals_["api_client"].assert_not_called()
 
     def test_trusted_request_preserves_tls_target_and_disallows_redirect(self):
@@ -84,6 +85,34 @@ class CheckTrustedApi(unittest.TestCase):
         handler = build.call_args.args[0]
         redirect_target = urlunsplit(("https", "example.invalid", "", "", ""))
         self.assertIsNone(handler.redirect_request(request, None, 302, "", {}, redirect_target))
+
+
+class CheckTokenInput(unittest.TestCase):
+    def test_reads_one_token_from_an_owner_only_regular_file(self):
+        with TemporaryFile(mode="w+") as stream:
+            stream.write("fixture-token\n")
+            stream.seek(0)
+            self.assertEqual(checker["read_token"](stream), "fixture-token")
+
+    def test_rejects_group_readable_file_before_reading(self):
+        with TemporaryFile(mode="w+") as stream:
+            os.fchmod(stream.fileno(), 0o640)
+            with self.assertRaises(ValueError), patch.object(stream, "read") as read:
+                checker["read_token"](stream)
+            read.assert_not_called()
+
+    def test_rejects_a_file_owned_by_another_user_before_reading(self):
+        with TemporaryFile(mode="w+") as stream:
+            with patch.object(os, "geteuid", return_value=os.geteuid() + 1), \
+                    self.assertRaises(ValueError), patch.object(stream, "read") as read:
+                checker["read_token"](stream)
+            read.assert_not_called()
+
+    def test_rejects_non_regular_input(self):
+        read_end, write_end = os.pipe()
+        with os.fdopen(read_end) as stream, os.fdopen(write_end, "w"):
+            with self.assertRaises(ValueError):
+                checker["read_token"](stream)
 
 
 class CheckActionsEvidence(unittest.TestCase):

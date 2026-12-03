@@ -3,9 +3,10 @@
 
 import argparse
 import json
+import os
+import stat
 import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -87,19 +88,27 @@ def check_workflow(get, workflow, probe_job, now):
     return "fresh", f"scheduled probe ran successfully on {checked_at(run).isoformat()} ({url})"
 
 
+def read_token(stream):
+    metadata = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077):
+        raise ValueError("redirect stdin from a private file owned by the cron user")
+    token = stream.read().strip()
+    if not token or any(char.isspace() for char in token):
+        raise ValueError("expected one GitHub token in the file")
+    return token
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Redirect stdin from a private file holding a deploy-repository Actions:read credential.",
+    )
     parser.add_argument("--api-origin", required=True, type=github_api_origin,
                         help="Trusted HTTPS GitHub API origin")
-    parser.add_argument("--token-file", required=True, type=Path,
-                        help="Private file holding a deploy-repository Actions:read credential")
     args = parser.parse_args()
     try:
-        if not args.token_file.is_file() or args.token_file.stat().st_mode & 0o077:
-            raise ValueError("the token must be in a file accessible only to the cron user")
-        token = args.token_file.read_text(encoding="utf-8").strip()
-        if not token or any(char.isspace() for char in token):
-            raise ValueError("expected one GitHub token in the file")
+        token = read_token(sys.stdin)
     except (OSError, ValueError) as error:
         print(f"Actions evidence unavailable ({type(error).__name__}): check the private token file", file=sys.stderr)
         return 2
