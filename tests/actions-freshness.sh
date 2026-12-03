@@ -3,11 +3,19 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 python3 -B - <<'PY'
+import argparse
+from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
+from io import BytesIO, StringIO
 import runpy
+import sys
 import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import urlunsplit
 
-check = runpy.run_path("check-actions-freshness.py")["check_workflow"]
+checker = runpy.run_path("check-actions-freshness.py")
+check = checker["check_workflow"]
+trusted_origin = urlunsplit(("https", "api.github.com", "", "", ""))
 now = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
 
 def run(conclusion="success", age=3, status="completed"):
@@ -30,6 +38,53 @@ def audit(runs, jobs):
             return {"jobs": jobs}
         raise AssertionError(path)
     return check(get, "test.yml", "expected probe", now)[0]
+
+class CheckTrustedApi(unittest.TestCase):
+    def test_only_the_exact_https_api_origin_is_allowed(self):
+        parse = checker["github_api_origin"]
+        self.assertEqual(parse(trusted_origin), trusted_origin)
+        self.assertEqual(parse(trusted_origin + "/"), trusted_origin)
+        for origin in (
+            urlunsplit(("http", "api.github.com", "", "", "")),
+            urlunsplit(("https", "api.github.com.example.invalid", "", "", "")),
+            urlunsplit(("https", "api.github.com@example.invalid", "", "", "")),
+            urlunsplit(("https", "api.github.com:443", "", "", "")),
+            trusted_origin + "/repos",
+            trusted_origin + "?",
+            trusted_origin + "#",
+        ):
+            with self.subTest(origin=origin), self.assertRaises(argparse.ArgumentTypeError):
+                parse(origin)
+
+    def test_bad_origin_is_rejected_before_credentials_or_network(self):
+        main = checker["main"]
+        untrusted = urlunsplit(("https", "example.invalid", "", "", ""))
+        args = ["checker", "--api-origin", untrusted, "--token-file", "unused"]
+        with patch.object(sys, "argv", args), redirect_stderr(StringIO()), \
+                patch.object(checker["Path"], "is_file") as open_token, \
+                patch.dict(main.__globals__, api_client=Mock()) as globals_:
+            with self.assertRaises(SystemExit) as failure:
+                main()
+            self.assertEqual(failure.exception.code, 2)
+            open_token.assert_not_called()
+            globals_["api_client"].assert_not_called()
+
+    def test_trusted_request_preserves_tls_target_and_disallows_redirect(self):
+        client = checker["api_client"]
+        opener = Mock()
+        opener.open.return_value = BytesIO(b'{"workflow_runs":[]}')
+        build = Mock(return_value=opener)
+        with patch.dict(client.__globals__, build_opener=build):
+            get = client(trusted_origin, "fixture")
+            self.assertEqual(get("/actions/runs/41/jobs"), {"workflow_runs": []})
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url,
+                         f"{trusted_origin}/repos/piwas-21/restaurant-app-deploy/actions/runs/41/jobs")
+        self.assertEqual(request.get_header("Authorization"), "Bearer fixture")
+        handler = build.call_args.args[0]
+        redirect_target = urlunsplit(("https", "example.invalid", "", "", ""))
+        self.assertIsNone(handler.redirect_request(request, None, 302, "", {}, redirect_target))
+
 
 class CheckActionsEvidence(unittest.TestCase):
     def test_recent_run_with_executed_probe_is_fresh(self):

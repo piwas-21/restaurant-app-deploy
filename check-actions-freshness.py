@@ -7,10 +7,12 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import URLError
+from urllib.parse import urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPOSITORY = "piwas-21/restaurant-app-deploy"
-REPO_API = f"https://api.github.com/repos/{REPOSITORY}"
+GITHUB_API_HOST = "api.github.com"
+GITHUB_WEB_HOST = "github.com"
 WORKFLOWS = {
     "provisioning-smoke.yml": "provision, verify, destroy",
     "token-check.yml": "are both funnel tokens still valid",
@@ -24,11 +26,19 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def api_client(token):
+def github_api_origin(value):
+    trusted = urlunsplit(("https", GITHUB_API_HOST, "", "", ""))
+    if value not in (trusted, f"{trusted}/"):
+        raise argparse.ArgumentTypeError("expected the HTTPS origin for api.github.com")
+    return value.rstrip("/")
+
+
+def api_client(api_origin, token):
+    root = f"{github_api_origin(api_origin)}/repos/{REPOSITORY}"
     opener = build_opener(NoRedirect())
 
     def get(path):
-        request = Request(f"{REPO_API}{path}", headers={
+        request = Request(f"{root}{path}", headers={
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
         })
@@ -59,7 +69,7 @@ def check_workflow(get, workflow, probe_job, now):
     if age < timedelta(0):
         raise ValueError("run creation time is in the future")
     run_id = int(run["id"])
-    url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
+    url = urlunsplit(("https", GITHUB_WEB_HOST, f"/{REPOSITORY}/actions/runs/{run_id}", "", ""))
     if age > MAX_AGE:
         return "stale", f"last completed scheduled run was {age.days} days ago ({url})"
 
@@ -79,6 +89,8 @@ def check_workflow(get, workflow, probe_job, now):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--api-origin", required=True, type=github_api_origin,
+                        help="Trusted HTTPS GitHub API origin")
     parser.add_argument("--token-file", required=True, type=Path,
                         help="Private file holding a deploy-repository Actions:read credential")
     args = parser.parse_args()
@@ -92,7 +104,7 @@ def main():
         print(f"Actions evidence unavailable ({type(error).__name__}): check the private token file", file=sys.stderr)
         return 2
 
-    get = api_client(token)
+    get = api_client(args.api_origin, token)
     now = datetime.now(timezone.utc)
     exit_code = 0
     for workflow, probe in WORKFLOWS.items():
