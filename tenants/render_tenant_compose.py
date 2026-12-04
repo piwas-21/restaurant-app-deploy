@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Render managed tenant Compose, with a guarded logging-only refresh for Demo."""
+
+import argparse
+from contextlib import contextmanager
+import copy
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+import yaml
+
+
+DEPLOY_DIR = Path(__file__).resolve().parents[1]
+DEMO_DIR = Path("/opt/rumi/tenants/demo")
+DEPLOY_LOCK = Path("/tmp/rumi-deploy.lock")
+TEMPLATE = "tenants/templates/docker-compose.tenant.yml.tpl"
+COMPOSE = "docker-compose.yml"
+BACKUP_DIR = ".compose-only-logging-backup"
+APP_SERVICES = ("backend-demo", "frontend-demo")
+DEMO_SERVICES = (*APP_SERVICES, "redis-demo")
+OTHER_COMPOSE_FILES = ("compose.yml", "compose.yaml", "docker-compose.yaml", "compose.override.yml",
+                       "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml")
+ENV_OVERRIDES = ("COMPOSE_FILE", "COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_PROFILES")
+
+
+class PlanRefused(Exception):
+    pass
+
+
+def canonical_render(deploy_dir, slug):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,30}", slug):
+        raise PlanRefused("The tenant slug is invalid.")
+    return (deploy_dir / TEMPLATE).read_bytes().replace(b"__SLUG__", slug.encode("ascii"))
+
+
+def occupied(path):
+    return path.exists() or path.is_symlink()
+
+
+def regular_file(path):
+    if path.is_symlink() or not path.is_file():
+        raise PlanRefused("An expected Demo file is missing or indirect.")
+    return path
+
+
+def docker(directory, *args, data=None):
+    return subprocess.run(("docker", *args), cwd=directory, input=data, capture_output=True,
+                          check=True, timeout=30).stdout
+
+
+def require_demo_scope(deploy_dir, directory):
+    roles = re.findall(r"^BOX_ROLE=([^\r\n]*)$", (deploy_dir / ".env").read_text(), re.MULTILINE)
+    demo = yaml.safe_load((deploy_dir / "tenants/registry.yml").read_bytes())["tenants"]["demo"]
+    scope = {"box": "staging", "managed": "scripts", "status": "active", "compose_project": "tenant-demo"}
+    if roles != ["staging"] or any(demo.get(key) != value for key, value in scope.items()):
+        raise PlanRefused("Expected the active scripts-managed staging Demo.")
+    if directory.resolve(strict=True) != directory:
+        raise PlanRefused("Expected the canonical Demo directory.")
+    regular_file(directory / ".provisioned")
+    regular_file(directory / ".env")
+    if any(occupied(directory / name) for name in OTHER_COMPOSE_FILES):
+        raise PlanRefused("An alternate Demo Compose file is present.")
+    environment = docker(directory, "compose", "config", "--environment").decode()
+    if any(key in os.environ or re.search(rf"^{key}=", environment, re.MULTILINE) for key in ENV_OVERRIDES):
+        raise PlanRefused("A Compose selection override is present.")
+
+
+def verify_logging_only(previous, canonical):
+    allowed = copy.deepcopy(previous)
+    for service in APP_SERVICES:
+        policy = canonical["services"][service]["logging"]
+        options = policy["options"]
+        if (policy.get("driver") != "json-file" or set(options) != {"max-size", "max-file"}
+                or not re.fullmatch(r"[1-9]\d*[kmg]", options["max-size"], re.ASCII)
+                or not re.fullmatch(r"[1-9]\d*", options["max-file"], re.ASCII)):
+            raise PlanRefused("The canonical template logging policy is invalid.")
+        prior_policy = allowed["services"][service].get("logging")
+        if prior_policy is not None and prior_policy != policy:
+            raise PlanRefused("The previous file has an independent logging policy.")
+        allowed["services"][service]["logging"] = policy
+    if allowed != canonical or allowed == previous:
+        raise PlanRefused("The only permitted change is adding the canonical Demo logging limits.")
+
+
+def resolved_compose(directory, contents=None):
+    args = ("compose", "--project-directory", str(directory))
+    if contents is not None:
+        args += ("-f", "-")
+    model = json.loads(docker(directory, *args, "config", "--format", "json", data=contents))
+    if model.get("name") != "tenant-demo" or set(model.get("services", {})) != set(DEMO_SERVICES):
+        raise PlanRefused("The effective Compose project is outside the Demo scope.")
+    return model
+
+
+def running_images(directory, model):
+    identities = {}
+    for service in DEMO_SERVICES:
+        container = docker(directory, "compose", "ps", "--status", "running", "-q", service).decode().strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", container):
+            raise PlanRefused("The Demo services must each have one running container.")
+        image = docker(directory, "inspect", "--format", "{{.Image}}", container).decode().strip()
+        reference = model["services"][service]["image"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:_@-]+", reference):
+            raise PlanRefused("A Demo image reference is invalid.")
+        local = docker(directory, "image", "inspect", "--format", "{{.Id}}", reference).decode().strip()
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", image) or image != local:
+            raise PlanRefused("A configured Demo image does not match the running image.")
+        identities[service] = (container, image)
+    return identities
+
+
+def digest_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid
+
+
+def backup_file(directory):
+    folder = directory / BACKUP_DIR
+    if folder.is_symlink() or not folder.is_dir() or stat.S_IMODE(folder.stat().st_mode) != 0o700:
+        raise PlanRefused("The Demo Compose backup directory is not protected.")
+    if folder.stat().st_uid != os.geteuid():
+        raise PlanRefused("The Demo Compose backup directory belongs to another user.")
+    return folder / COMPOSE
+
+
+def sample(deploy_dir, directory, rollback):
+    require_demo_scope(deploy_dir, directory)
+    path = regular_file(directory / COMPOSE)
+    installed = path.read_bytes()
+    identity = file_identity(path)
+    canonical = canonical_render(deploy_dir, "demo")
+    if rollback and installed != canonical:
+        raise PlanRefused("The installed Demo file no longer matches the canonical render.")
+    previous = installed
+    if rollback:
+        backup = regular_file(backup_file(directory))
+        if file_identity(backup)[2:] != identity[2:]:
+            raise PlanRefused("The Demo Compose backup metadata differs from the installed file.")
+        previous = backup.read_bytes()
+    verify_logging_only(yaml.safe_load(previous), yaml.safe_load(canonical))
+    old_model, new_model = (resolved_compose(directory, contents) for contents in (previous, canonical))
+    verify_logging_only(old_model, new_model)
+    active = new_model if rollback else old_model
+    if resolved_compose(directory) != active:
+        raise PlanRefused("Default Compose discovery does not match the expected Demo file.")
+    identities = running_images(directory, active)
+    evidence = (rollback, digest_bytes(previous), digest_bytes(canonical), identity, active, identities)
+    digest = digest_bytes(json.dumps(evidence, sort_keys=True).encode())
+    return digest, installed, identity, previous if rollback else canonical, old_model if rollback else new_model
+
+
+def stage_file(path, content, identity=None):
+    with path.open("xb") as output:
+        output.write(content)
+        if identity is not None:
+            mode, uid, gid = identity[2:]
+            os.fchown(output.fileno(), uid, gid)
+            os.fchmod(output.fileno(), mode)
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def write_canonical_compose(deploy_dir, slug, path):
+    content = canonical_render(deploy_dir, slug)
+    # Normal provisioning has always followed existing symlinks. Stage next to
+    # the resolved destination so atomic publication keeps that path behavior.
+    destination = path.resolve()
+    identity = file_identity(regular_file(destination)) if occupied(destination) else None
+    if identity is not None and not os.access(destination, os.W_OK):
+        raise PlanRefused("The existing Compose file is not writable.")
+    with tempfile.TemporaryDirectory(prefix=".provision-compose.", dir=destination.parent) as work:
+        replacement = Path(work) / COMPOSE
+        stage_file(replacement, content, identity)
+        if path.resolve() != destination:
+            raise PlanRefused("The Compose destination moved while rendering.")
+        if identity is None:
+            os.link(replacement, destination)
+        elif file_identity(regular_file(destination)) == identity:
+            os.replace(replacement, destination)
+        else:
+            raise PlanRefused("The existing Compose file changed while rendering.")
+
+
+def preserve_previous(directory, previous, installed, identity):
+    folder = directory / BACKUP_DIR
+    if not occupied(folder):
+        folder.mkdir(mode=0o700)
+    backup = backup_file(directory)
+    if not occupied(backup):
+        os.link(previous, backup)
+    if regular_file(backup).read_bytes() != installed or file_identity(backup)[2:] != identity[2:]:
+        raise PlanRefused("The existing Demo Compose backup is different.")
+
+
+def publish(directory, installed, identity, candidate, expected_model, rollback):
+    path = regular_file(directory / COMPOSE)
+    with tempfile.TemporaryDirectory(prefix=".compose-only.", dir=directory) as work:
+        previous, replacement = Path(work) / "previous", Path(work) / "replacement"
+        stage_file(previous, installed, identity)
+        stage_file(replacement, candidate, identity)
+        if not rollback:
+            preserve_previous(directory, previous, installed, identity)
+        if file_identity(path) != identity or path.read_bytes() != installed:
+            raise PlanRefused("The Demo Compose file changed before publication.")
+        replacement_identity = file_identity(replacement)
+        os.replace(replacement, path)
+        try:
+            if resolved_compose(directory) != expected_model:
+                raise PlanRefused("Default Compose discovery did not select the regenerated file.")
+        except (PlanRefused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            if not path.is_symlink() and path.is_file() and file_identity(path) == replacement_identity:
+                os.replace(previous, path)
+            raise
+
+
+def lock_identity(entry):
+    return entry.st_dev, entry.st_ino, entry.st_mode, entry.st_uid, entry.st_gid
+
+
+@contextmanager
+def hold_deploy_lock(path, tenant_uid):
+    actor_uid = os.geteuid()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent_info = os.fstat(parent)
+        # A sticky shared directory protects the entry owned by a trusted writer.
+        writable = parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        sticky = parent_info.st_mode & stat.S_ISVTX
+        if parent_info.st_uid not in (0, actor_uid) or (writable and not sticky):
+            raise PlanRefused("The deployment lock directory is not trusted.")
+        named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (not stat.S_ISREG(named.st_mode) or named.st_nlink != 1 or named.st_mode & stat.S_IWOTH
+                or named.st_uid not in (0, actor_uid, tenant_uid)):
+            raise PlanRefused("The deployment lock must be a trusted regular file with one link.")
+        lock = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            def require_current():
+                current_parent = os.stat(path.parent, follow_symlinks=False)
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                opened = os.fstat(lock)
+                if (lock_identity(current_parent) != lock_identity(parent_info)
+                        or lock_identity(current) != lock_identity(named)
+                        or lock_identity(opened) != lock_identity(named)
+                        or current.st_nlink != 1 or opened.st_nlink != 1):
+                    raise PlanRefused("The deployment lock identity changed.")
+
+            require_current()
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require_current()
+            yield require_current
+        finally:
+            os.close(lock)
+    finally:
+        os.close(parent)
+
+
+def regenerate(deploy_dir, directory, lock_path, rollback, digest):
+    with hold_deploy_lock(lock_path, directory.stat().st_uid) as require_current:
+        snapshot = sample(deploy_dir, directory, rollback)
+        if snapshot != sample(deploy_dir, directory, rollback):
+            raise PlanRefused("Demo changed during the Compose-only plan.")
+        require_current()
+        expected, installed, identity, candidate, expected_model = snapshot
+        if digest is None:
+            print(f"Demo Compose {'rollback' if rollback else 'apply'} plan digest {expected}")
+        elif digest != expected:
+            raise PlanRefused("The Demo Compose plan changed. Generate a new plan.")
+        else:
+            publish(directory, installed, identity, candidate, expected_model, rollback)
+            print(f"Demo Compose {'rolled back' if rollback else 'regenerated'} for normal application refresh.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    render = modes.add_parser("render", allow_abbrev=False)
+    render.add_argument("slug")
+    render.add_argument("--output", type=Path)
+    guarded = modes.add_parser("regenerate", allow_abbrev=False)
+    guarded.add_argument("slug", choices=("demo",))
+    operation = guarded.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--plan", action="store_true")
+    operation.add_argument("--apply", metavar="DIGEST")
+    operation.add_argument("--plan-rollback", action="store_true")
+    operation.add_argument("--rollback", metavar="DIGEST")
+    args = parser.parse_args()
+    try:
+        if args.mode == "render":
+            if args.output is None:
+                sys.stdout.buffer.write(canonical_render(DEPLOY_DIR, args.slug))
+            else:
+                write_canonical_compose(DEPLOY_DIR, args.slug, args.output)
+        else:
+            digest = args.apply if args.apply is not None else args.rollback
+            if digest is not None and not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise PlanRefused("Enter the complete SHA-256 plan digest.")
+            regenerate(DEPLOY_DIR, DEMO_DIR, DEPLOY_LOCK, args.plan_rollback or args.rollback is not None, digest)
+    except PlanRefused as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError, subprocess.SubprocessError):
+        print("Could not verify or render tenant Compose. Check the deploy lock and plan.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
