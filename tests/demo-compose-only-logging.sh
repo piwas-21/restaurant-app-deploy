@@ -23,6 +23,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import secrets
 import shutil
 import stat
 import sys
@@ -46,7 +47,7 @@ shutil.copyfile(root / mode.TEMPLATE, deploy / mode.TEMPLATE)
 (deploy / "tenants/registry.yml").write_text(
     "tenants:\n  demo: {box: staging, managed: scripts, status: active, compose_project: tenant-demo}\n"
 )
-marker = "fixture-value-for-data-redaction"
+marker = secrets.token_urlsafe(24)
 (project / ".env").write_text(
     "FRONTEND_TAG=fixture\nTENANT_DB=fixture\nTENANT_DB_ROLE=fixture\n"
     f"TENANT_DB_PASSWORD={marker}\nTENANT_CURRENCY=EUR\nTENANT_LANGUAGES=en\nTENANT_MODULES=\n"
