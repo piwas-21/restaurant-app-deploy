@@ -173,9 +173,16 @@ box and that no tenant or control-plane site owns the name.
    both the control-plane staging and Demo hosts still serve their workloads.
 
    ```sh
-   ./verify-env.sh staging
-   ./verify-env.sh https://app-staging.sofrapiwas.com
+   ./verify-env.sh staging --dns-audit "$STAGING_IPV4" "$RESOLVER_ONE" "$RESOLVER_TWO"
+   ./verify-env.sh https://app-staging.sofrapiwas.com --dns-audit "$STAGING_IPV4" "$RESOLVER_ONE" "$RESOLVER_TWO"
    ```
+
+   Set `STAGING_IPV4` from the staging box inventory and use two independent recursive
+   resolver IPv4 addresses with `dig` installed. The audit reports the address used by
+   the local client, each resolver's A record, and HTTPS health at the expected box
+   address with the original hostname and normal TLS verification. A DNS failure still
+   fails the cutover check when the pinned HTTPS origin is healthy. Before enabling the
+   alias, the DNS diagnostics can be used even if its HTTPS certificate is pending.
 
 The overlap does not change the frontend build's primary origin. Before
 changing `STAGING_PUBLIC_URL` and rebuilding the staging image, save the prior
@@ -1299,6 +1306,44 @@ restart does not take this lock. The transaction validated the fragment against 
 base mounted at the time. A cold start can pick up a separately synced base, so
 validate the selected on-disk Caddyfile and recovered fragments together before
 recreating Caddy, then verify effective routing before resuming releases.
+
+### Refresh only the managed Demo Caddy route
+
+On staging, use an exclusive maintenance window for the Demo HSTS adoption.
+Pause static sync, tenant provisioning, image refresh and Caddy changes for the
+window. Automatic static sync
+uses a separate path from the deploy and Caddy locks, so the operator must
+coordinate it before planning or applying the change (#322). The installed
+release must include this command and the reviewed tenant template and registry.
+
+```bash
+cd /opt/rumi/deploy
+./refresh-demo-caddy-route.sh --plan
+./refresh-demo-caddy-route.sh --apply <digest-from-plan>
+```
+
+The read-only plan accepts only the existing Demo fragment that matches the
+canonical render with the HSTS line removed. An older fragment may also omit
+its generated preview marker comment. The digest binds the action, candidate,
+both bases, Caddy identity, active and cold portal authentication inputs, and
+existing imports. Plan generation does not validate
+Caddy configuration. Apply rechecks the digest,
+validates the complete shadow import set with both the mounted and cold-start
+bases, and reloads the running Caddy. It retains the exact previous fragment
+under `caddy-tenants/.demo-hsts-rollback`. Keep the prior file through acceptance.
+The operation only covers an already provisioned active Demo using legacy
+ingress. It does not provision Demo or restart any container.
+
+Before and after apply, record Caddy and Demo container IDs, start times and
+served app revisions. Check the existing HTTP redirect with a query string, the
+locale redirect, the frontend, menu, `/api/health`, both version endpoints and a
+known public upload. Require normal TLS verification, unchanged revisions and
+upload checksum, and exactly one intended HSTS header on the applicable HTTPS
+responses. Check Classic staging and Sofra health before ending the window.
+If acceptance fails, run `./refresh-demo-caddy-route.sh --plan-rollback`, then
+`./refresh-demo-caddy-route.sh --rollback <digest-from-plan>` in the same window
+and repeat the baseline checks. Investigate pending activation records through
+the recovery procedure above before any retry.
 
 **Login throttle per tenant.** The backend allows 5 login attempts per 15-minute
 window **per client IP** (`RateLimiterSettings.AuthPermitLimit`) and that is the
