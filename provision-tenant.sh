@@ -33,10 +33,15 @@ SLUG="${1:?usage: $0 <slug>   (a tenant key in tenants/registry.yml)}"
 # The renderer performs active/scripts/box checks, backs up changed files and proves
 # every unrelated Compose value remains unchanged. It never writes the registry.
 if [[ "${2:-}" == "--runtime-branding-only" ]]; then
+  if [[ "$SLUG" == demo ]]; then
+    # shellcheck source=demo-writer-lock.sh
+    source ./demo-writer-lock.sh
+    acquire_demo_writer_lock
+  fi
   exec python3 ./tenants/render-runtime-branding.py "$SLUG" "${@:3}"
 fi
-# Existing Demo can regenerate the canonical Compose file without the other
-# provisioning stages. The renderer refuses every non-logging model change.
+# Approved staging tenants can regenerate Compose without the other provisioning
+# stages. The renderer refuses every non-logging model change.
 if [[ "${2:-}" == "--compose-only" ]]; then
   exec python3 ./tenants/render_tenant_compose.py regenerate "$SLUG" "${@:3}"
 fi
@@ -46,6 +51,11 @@ if [[ "${2:-}" == "--smoke-lease" ]]; then
 elif [[ $# -ne 1 || "$SLUG" == smoke ]]; then
   echo "ERROR: unknown provisioning mode or smoke fixture without its controller" >&2
   exit 2
+fi
+if [[ "$SLUG" == demo ]]; then
+  # shellcheck source=demo-writer-lock.sh
+  source ./demo-writer-lock.sh
+  acquire_demo_writer_lock
 fi
 # shellcheck source=tenant-feature-flags.sh
 source ./tenant-feature-flags.sh
