@@ -1922,7 +1922,8 @@ Open a PR to `develop`, then release to `main`. Infra changes trigger the
 production and staging sync workflows. They copy files without restarting
 services, retain generated `caddy-tenants/<slug>.caddy` files and exclude
 box-local settings. Their leftover-file reports use read-only rsync dry runs.
-Review each reported file before removing it.
+Review each reported file before removing it. An unavailable or incomplete
+report emits a warning without blocking the static sync.
 
 The full syncs and staging registry-only sync take `/tmp/rumi-deploy.lock`
 first and the `caddy-tenants` lifecycle lock second, for the entire remote
