@@ -45,7 +45,7 @@ for filename, suffix in (("primary.json", ""), ("tenant.json", "-log-rotation-te
 PY
 
 python3 -B - "$root" "$scratch" <<'PY'
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -69,8 +69,6 @@ shutil.copyfile(root / "tenants/templates" / filename, templates / filename)
     "tenants:\n  demo: {box: staging, managed: scripts, status: active, compose_project: tenant-demo}\n"
 )
 (deploy / ".env").write_text("BOX_ROLE=staging\n")
-lock = scratch.resolve() / "deploy.lock"
-lock.touch()
 policies = check_demo.template_policies(deploy)
 backend, frontend = check_demo.SERVICES
 containers = {backend: "a" * 64, frontend: "b" * 64}
@@ -80,7 +78,7 @@ model = {"name": "tenant-demo", "services": {
     frontend: {"logging": policies[frontend]},
 }}
 live = {
-    containers[backend]: {"Type": "json-file", "Config": {}},
+    containers[backend]: {"Type": "json-file", "Config": {"max-size": "128m", "compress": "true"}},
     containers[frontend]: {"Type": "json-file", "Config": {"max-size": "20m", "max-file": "3"}},
 }
 
@@ -95,13 +93,29 @@ def docker(directory, *arguments):
     return json.dumps(live[arguments[-1]])
 
 
-def check():
-    output = io.StringIO()
+def check(change=None):
+    output, error = io.StringIO(), io.StringIO()
+    compose_calls = 0
+
+    def sampled_docker(directory, *arguments):
+        nonlocal compose_calls
+        if arguments == ("compose", "config", "--format", "json"):
+            compose_calls += 1
+            if compose_calls == 2 and change:
+                mapping, key, value = change
+                mapping[key] = value
+        return docker(directory, *arguments)
+
     with patch.object(check_demo, "DEPLOY_DIR", deploy), patch.object(check_demo, "DEMO_DIR", demo), \
-         patch.object(check_demo, "DEPLOY_LOCK", lock), patch.object(check_demo, "docker", docker), \
-         redirect_stdout(output):
+         patch.object(check_demo, "docker", sampled_docker), redirect_stdout(output), redirect_stderr(error):
         status = check_demo.main()
-    assert marker not in output.getvalue()
+    assert compose_calls == 2
+    assert marker not in output.getvalue() + error.getvalue()
+    if change:
+        assert status == 1 and not output.getvalue()
+        assert "project changed during readback" in error.getvalue()
+        return
+    assert not error.getvalue()
     return status, json.loads(output.getvalue())
 
 
@@ -111,5 +125,17 @@ for service in (backend, frontend):
     model["services"][service]["logging"] = policies[service]
     live[containers[service]] = {"Type": "json-file", "Config": policies[service]["options"]}
 assert check() == (0, {service: {"generated": "matches", "running": "matches"} for service in (backend, frontend)})
-print("Demo logging readback distinguishes the generated render from running container limits")
+replacement_id = "c" * 64
+live[replacement_id] = live[containers[backend]]
+for mapping, key, changed in (
+    (model["services"][backend], "logging", {"driver": "json-file", "options": {"max-size": "64m", "max-file": "24"}}),
+    (containers, backend, replacement_id),
+    (live, containers[frontend], {"Type": "json-file", "Config": {"max-size": "20m", "max-file": "3"}}),
+):
+    previous = mapping[key]
+    try:
+        check((mapping, key, changed))
+    finally:
+        mapping[key] = previous
+print("Demo logging readback distinguishes generated and running limits and rejects changes between samples")
 PY

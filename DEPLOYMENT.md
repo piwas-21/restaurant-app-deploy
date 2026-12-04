@@ -1678,7 +1678,9 @@ to another tenant.
 On the staging box, use `python3 tenants/check-demo-log-rotation.py` from
 `/opt/rumi/deploy` to compare Demo's effective Compose and running containers
 with the managed template. It reports only per-service status. Exit 2 identifies
-a missing or different policy in the generated render or running container. For a
+a missing or different policy in the generated render or running container. The
+check requires matching Compose policies, container IDs and running log options
+in two samples. Re-run it if the project changes during the check. For a
 missing render policy, schedule the normal managed regeneration. If the render
 already matches, check the exact image and use the next approved recreation of
 that service. Preserve the existing observation interval before rotation.
