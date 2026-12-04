@@ -1719,18 +1719,19 @@ Compose files receive the policy. Image refreshes use the already generated file
 Confirm effective logging options, served revision and health before proceeding
 to another tenant.
 
-For existing staging Demo and Pide & Grill Preview, the provisioner can
-regenerate the Compose file from the same template as normal provisioning.
-The tenant must be active and scripts-managed on the staging box. This mode
-refuses changes outside the two logging sections in both the raw YAML and the
-resolved Compose model. The checked-in template, active services and local
-images must match the plan at apply time.
+For existing staging Demo, Pide & Grill Preview and Kebab Dilhan, the
+provisioner can apply the managed template's Compose logging policy. The
+tenant must be active and scripts-managed on the staging box. This mode
+refuses changes outside the two logging sections in both the raw YAML and
+the resolved Compose model. The checked-in template and running service and
+image identities must match the plan at apply time.
 The mode takes the existing `/tmp/rumi-deploy.lock` nonblocking. It verifies the
 trusted sticky parent and the ownership and identity of the regular, single-link
 lock file, opens the file read-only without following links and rechecks the
 same inode before publishing. For Demo, it then takes the Demo writer lock on
 the Deploy checkout's `tenants/` directory and rechecks that directory at
-publication. Pide & Grill Preview uses the host deploy lock alone.
+publication. Pide & Grill Preview and Kebab Dilhan use the host deploy lock
+alone.
 
 Ordinary Demo provision, runtime branding, teardown and registry image refresh
 take the same writer lock. They refuse a competing writer before changing the
@@ -1753,6 +1754,15 @@ For Pide & Grill Preview, use `pidegrill-preview` in both provisioner commands.
 From `/opt/rumi/tenants/pidegrill-preview`, use `docker compose ps -q` for
 `backend-pidegrill-preview` and `frontend-pidegrill-preview`, then use the
 `docker inspect` format above to read their effective caps.
+
+For Kebab Dilhan, use `kebabdilhan` in both provisioner commands. The plan
+requires the reviewed historical Compose shape and inserts the template's
+app logging policy while retaining the original bytes and Redis service.
+The Redis container must match the approved Docker Official Image index and
+selected Linux/amd64 manifest. The mutable Compose reference is preserved.
+Plan again after any service or image change and investigate a manifest
+mismatch before applying. Read back the app logging caps with the same
+per-service commands after the normal app refresh.
 
 This mode preserves the tenant's env, credentials, application data and Caddy
 route. It updates only the generated Compose file and retains the exact previous
