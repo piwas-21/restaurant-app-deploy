@@ -2,19 +2,13 @@
 # Run the real static/registry rsync receiver under the existing box locks.
 set -euo pipefail
 
-# The normal first-time bootstrap already puts caddy-lifecycle.sh and its
-# directory under /opt/rumi/deploy. This wrapper stays in the Actions checkout.
-receiver=$(cat <<'RECEIVER'
-flock -w 300 -E 99 /tmp/rumi-deploy.lock bash -c '
-  set -euo pipefail
-  cd /opt/rumi/deploy
-  source ./caddy-lifecycle.sh
-  receive_locked() {
-    require_clear_caddy_activation || return 1
-    rsync "$@"
-  }
-  with_caddy_lifecycle_lock receive_locked "$@"
-' deploy-rsync
-RECEIVER
-)
+# openrsync splits --rsync-path before SSH rejoins its command arguments. Keep
+# the receiver on one line without quoted argument boundaries. The bootstrapped
+# box uses Bash and already has the Caddy lifecycle helper and directory.
+receiver='test x${BASH_VERSION:+bash} = xbash && set -euo pipefail && cd /opt/rumi/deploy'
+receiver+=' && { test -e /tmp/rumi-deploy.lock || : >>/tmp/rumi-deploy.lock; }'
+receiver+=' && exec 8</tmp/rumi-deploy.lock && flock -w 300 -E 99 8'
+receiver+=' && . ./caddy-lifecycle.sh'
+receiver+=' && exec 9<caddy-tenants && flock -w 30 -E 99 9'
+receiver+=' && require_clear_caddy_activation && rsync'
 exec rsync --rsync-path="$receiver" "$@"
