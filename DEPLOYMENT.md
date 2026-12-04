@@ -163,7 +163,7 @@ box and that no tenant or control-plane site owns the name.
    ```sh
    docker compose -f docker-compose.prod.yml config --quiet
    docker compose -f docker-compose.prod.yml run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-   docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate caddy
+   ./recreate-caddy.sh
    ```
 
 3. From outside the box, verify trusted TLS and health on both origins, and
@@ -186,7 +186,7 @@ endpoints. Keep the old API route available during provider migration and
 verify the printer staging connection before retiring the legacy hostname.
 
 To roll back the alias before rebaking the frontend, clear `STAGING_APP_ALIAS`
-and recreate only Caddy on staging. Re-run the legacy health check. Retain the
+and run `./recreate-caddy.sh` on staging. Re-run the legacy health check. Retain the
 legacy DNS and provider endpoints throughout the overlap.
 
 ### Sofra marketing site (staging box only)
