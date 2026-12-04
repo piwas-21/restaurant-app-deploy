@@ -13,12 +13,11 @@ import tempfile
 
 import yaml
 
+from demo_branding_model import BACKEND, checked_model, intended_branding, verify_branding_delta
 from render_tenant_compose import (DEPLOY_DIR, DEPLOY_LOCK, TENANTS_DIR, PlanRefused,
-                                   docker, hold_demo_writer, hold_deploy_lock, regular_file,
-                                   resolved_compose, stage_file)
+                                   docker, hold_demo_writer, hold_deploy_lock, stage_file)
 
 DEMO_DIR = TENANTS_DIR / "demo"
-BACKEND = "backend-demo"
 FRONTEND = "frontend-demo"
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 CONFIG_FILES = ("docker-compose.yml", ".env")
@@ -33,6 +32,12 @@ class BrandingFile:
 
     def same_contents_and_permissions(self, other):
         return self.data == other.data and self.identity[2:] == other.identity[2:]
+
+
+@dataclass(frozen=True)
+class BrandingState:
+    files: dict[str, BrandingFile]
+    model: dict
 
 
 def describe_file(info):
@@ -57,17 +62,41 @@ def snapshot_branding(directory):
     return {name: read_branding_file(directory / name) for name in CONFIG_FILES}
 
 
-def require_scope(deploy, directory):
-    roles = re.findall(r"^BOX_ROLE=([^\r\n]*)$", (deploy / ".env").read_text(), re.MULTILINE)
-    demo = yaml.safe_load((deploy / "tenants/registry.yml").read_text())["tenants"]["demo"]
-    expected = {"box": "staging", "managed": "scripts", "status": "active", "compose_project": "tenant-demo"}
-    if roles != ["staging"] or any(demo.get(key) != value for key, value in expected.items()):
-        raise PlanRefused("Expected the active scripts-managed staging Demo.")
-    if directory.resolve(strict=True) != directory:
-        raise PlanRefused("Expected the canonical Demo directory.")
-    regular_file(directory / ".provisioned")
-    regular_file(directory / ".env")
-    regular_file(directory / "docker-compose.yml")
+def require_reproducible_ownership(directory, files):
+    parent = directory.stat()
+    actor = os.geteuid()
+    group = parent.st_gid
+    if (parent.st_uid != actor or parent.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or (not parent.st_mode & stat.S_ISGID and group != os.getegid())
+            or any(file.identity[3:] != (actor, group) for file in files.values())):
+        raise PlanRefused("The Demo renderer cannot preserve the current directory and file ownership. Run as the tenant owner with its group.")
+
+
+def read_verified_backups(directory, previous, rendered, suffix):
+    backups = {}
+    for name in CONFIG_FILES:
+        if previous[name].identity[2:] != rendered[name].identity[2:]:
+            raise PlanRefused("A Demo file changed ownership or permissions during rendering.")
+        if previous[name] == rendered[name]:
+            continue
+        try:
+            backup = read_branding_file(directory / (name + suffix))
+        except OSError as error:
+            raise PlanRefused("An exact renderer backup could not be opened safely before recreation.") from error
+        if not backup.same_contents_and_permissions(previous[name]):
+            raise PlanRefused("A renderer backup differs from its pre-render file. Backend recreation refused.")
+        backups[name] = backup
+    return backups
+
+
+def require_verified_backups(directory, suffix, backups):
+    for name, backup in backups.items():
+        try:
+            current = read_branding_file(directory / (name + suffix))
+        except OSError as error:
+            raise PlanRefused("A verified renderer backup could no longer be opened safely.") from error
+        if current != backup:
+            raise PlanRefused("A verified renderer backup changed. No further backend recreate was attempted.")
 
 
 def running_container(directory, service):
@@ -77,8 +106,7 @@ def running_container(directory, service):
     return identity
 
 
-def configured_backend_image(directory):
-    model = resolved_compose(directory)
+def configured_backend_image(directory, model):
     reference = model["services"][BACKEND]["image"]
     if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:_@-]+", reference):
         raise PlanRefused("The Demo backend image reference is invalid.")
@@ -92,8 +120,8 @@ def backend_image(directory, container):
     return docker(directory, "inspect", "--format", "{{.Image}}", container).decode().strip()
 
 
-def backend_identity(directory):
-    local_image = configured_backend_image(directory)
+def backend_identity(directory, model):
+    local_image = configured_backend_image(directory, model)
     container = running_container(directory, BACKEND)
     running_image = backend_image(directory, container)
     if running_image != local_image:
@@ -123,8 +151,8 @@ def recreate_backend(directory):
     subprocess.run(command, cwd=directory, capture_output=True, check=True, timeout=210)
 
 
-def failed_backend_container(directory, original_image, frontend):
-    if (configured_backend_image(directory) != original_image
+def failed_backend_container(directory, model, original_image, frontend):
+    if (configured_backend_image(directory, model) != original_image
             or running_container(directory, FRONTEND) != frontend):
         raise PlanRefused("Demo image or frontend changed after failure. The renderer backups were preserved.")
     container = docker(directory, "compose", "ps", "--all", "-q", BACKEND).decode().strip()
@@ -134,46 +162,47 @@ def failed_backend_container(directory, original_image, frontend):
     return container
 
 
-def restore_failed_branding(directory, previous, rendered, suffix, original_image, frontend, check_leases):
-    changed = [name for name in CONFIG_FILES if previous[name] != rendered[name]]
-    if len(changed) != 1:
+def restore_failed_branding(deploy, directory, previous, rendered, suffix, backups, original_image, frontend, check_leases):
+    if len(backups) != 1:
         raise PlanRefused("Backend recreation failed. Automatic recovery requires exactly one changed file. "
                           "The renderer backups were preserved.")
-    filename = changed[0]
-    backup_path = directory / (filename + suffix)
-    try:
-        backup = read_branding_file(backup_path)
-    except OSError as error:
-        raise PlanRefused("The exact renderer backup could not be opened safely. Automatic recovery refused.") from error
-    if not backup.same_contents_and_permissions(previous[filename]):
-        raise PlanRefused("The renderer backup differs from the pre-render file. Automatic recovery refused.")
-    failed_container = failed_backend_container(directory, original_image, frontend)
+    filename, backup = next(iter(backups.items()))
+    model = checked_model(deploy, directory, rendered.model)
+    failed_container = failed_backend_container(directory, model, original_image, frontend)
     with tempfile.TemporaryDirectory(prefix=".branding-recovery.", dir=directory) as work:
         restored = Path(work) / filename
         stage_file(restored, backup.data, backup.identity)
-        if failed_backend_container(directory, original_image, frontend) != failed_container:
+        model = checked_model(deploy, directory, rendered.model)
+        if failed_backend_container(directory, model, original_image, frontend) != failed_container:
             raise PlanRefused("The failed backend changed before file restoration. Automatic recovery refused.")
         check_leases()
-        if (snapshot_branding(directory) != rendered or read_branding_file(backup_path) != backup):
-            raise PlanRefused("Demo files or the renderer backup changed after rendering. Automatic recovery refused.")
+        require_verified_backups(directory, suffix, backups)
+        if snapshot_branding(directory) != rendered.files:
+            raise PlanRefused("Demo files changed after rendering. Automatic recovery refused.")
         os.replace(restored, directory / filename)
     print(f"Restored the previous {filename} from the renderer backup.", flush=True)
     try:
-        if failed_backend_container(directory, original_image, frontend) != failed_container:
+        model = checked_model(deploy, directory, previous.model)
+        if failed_backend_container(directory, model, original_image, frontend) != failed_container:
             raise PlanRefused("The backend container changed during recovery.")
         restored_snapshot = snapshot_branding(directory)
-        if (not restored_snapshot[filename].same_contents_and_permissions(previous[filename])
-                or any(rendered[name] != restored_snapshot[name] for name in CONFIG_FILES if name != filename)):
+        if (not restored_snapshot[filename].same_contents_and_permissions(previous.files[filename])
+                or any(rendered.files[name] != restored_snapshot[name] for name in CONFIG_FILES if name != filename)):
             raise PlanRefused("The restored files did not match the previous configuration.")
         check_leases()
+        checked_model(deploy, directory, previous.model)
+        if snapshot_branding(directory) != restored_snapshot:
+            raise PlanRefused("The restored files changed before the recovery recreate.")
         recreate_backend(directory)
-        current, current_image = backend_identity(directory)
+        model = checked_model(deploy, directory, previous.model)
+        current, current_image = backend_identity(directory, model)
         if (current == failed_container or current_image != original_image
                 or running_container(directory, FRONTEND) != frontend
                 or snapshot_branding(directory) != restored_snapshot):
             raise PlanRefused("The recovery readback did not match the original Demo identities.")
         check_leases()
-    except (PlanRefused, OSError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError) as error:
+    except (PlanRefused, OSError, KeyError, TypeError, ValueError, AttributeError, yaml.YAMLError,
+            subprocess.SubprocessError) as error:
         raise PlanRefused("The previous file was restored. Exact backend recovery could not be verified. "
                           "Inspect before retrying.") from error
 
@@ -181,45 +210,56 @@ def restore_failed_branding(directory, previous, rendered, suffix, original_imag
 def apply(deploy, directory, lock_path, runtime_url):
     with (hold_deploy_lock(lock_path, directory.stat().st_uid) as require_deploy_lock,
           hold_demo_writer(deploy) as require_writer_lock):
-        require_scope(deploy, directory)
-        previous_backend = backend_identity(directory)
+        runtime_url, keys = intended_branding(deploy, runtime_url)
+        model = checked_model(deploy, directory)
+        previous = BrandingState(snapshot_branding(directory), model)
+        require_reproducible_ownership(directory, previous.files)
+        previous_backend = backend_identity(directory, model)
         previous_frontend = running_container(directory, FRONTEND)
 
         def check_leases():
             require_deploy_lock()
             require_writer_lock()
 
-        previous = snapshot_branding(directory)
         check_leases()
+        if snapshot_branding(directory) != previous.files:
+            raise PlanRefused("Demo configuration changed before rendering. Backend recreation refused.")
         suffix = render_branding(deploy, directory, runtime_url)
-        rendered = snapshot_branding(directory)
-        if backend_identity(directory) != previous_backend or running_container(directory, FRONTEND) != previous_frontend:
+        rendered = BrandingState(snapshot_branding(directory), checked_model(deploy, directory))
+        verify_branding_delta(previous.model, rendered.model, runtime_url, keys)
+        backups = read_verified_backups(directory, previous.files, rendered.files, suffix)
+        if (backend_identity(directory, rendered.model) != previous_backend
+                or running_container(directory, FRONTEND) != previous_frontend):
             raise PlanRefused("Demo identity changed after rendering. Inspect the backups before retrying.")
         check_leases()
-        if snapshot_branding(directory) != rendered:
+        checked_model(deploy, directory, rendered.model)
+        require_verified_backups(directory, suffix, backups)
+        if snapshot_branding(directory) != rendered.files:
             raise PlanRefused("Demo configuration changed after rendering. Backend recreation refused.")
         try:
             recreate_backend(directory)
         except subprocess.CalledProcessError as error:
-            require_scope(deploy, directory)
-            restore_failed_branding(directory, previous, rendered, suffix, previous_backend[1],
+            restore_failed_branding(deploy, directory, previous, rendered, suffix, backups, previous_backend[1],
                                     previous_frontend, check_leases)
             raise PlanRefused("Branding deployment failed. The previous configuration and same-image backend "
                               "were restored.") from error
         except subprocess.TimeoutExpired as error:
             raise PlanRefused("Compose did not confirm termination. The renderer backups were preserved. "
                               "Inspect the Demo project before attempting recovery.") from error
-        current_backend = backend_identity(directory)
+        model = checked_model(deploy, directory, rendered.model)
+        current_backend = backend_identity(directory, model)
         if (current_backend[0] == previous_backend[0] or current_backend[1] != previous_backend[1]
-                or running_container(directory, FRONTEND) != previous_frontend):
-            raise PlanRefused("Demo readback differs from the pinned backend or original frontend. Review before retrying.")
+                or running_container(directory, FRONTEND) != previous_frontend
+                or snapshot_branding(directory) != rendered.files):
+            raise PlanRefused("Demo readback differs from the verified configuration, backend or original frontend. "
+                              "Review before retrying.")
         check_leases()
         print(f"Demo backend recreated using {current_backend[1]}. Frontend container identity verified.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--runtime-url")
+    parser.add_argument("--runtime-url", required=True)
     args = parser.parse_args()
     try:
         apply(DEPLOY_DIR, DEMO_DIR, DEPLOY_LOCK, args.runtime_url)
