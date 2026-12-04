@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render managed tenant Compose, with a guarded logging-only refresh for Demo."""
+"""Render managed tenant Compose and allow guarded logging refreshes on staging."""
 
 import argparse
 from contextlib import contextmanager
@@ -19,13 +19,13 @@ import yaml
 
 
 DEPLOY_DIR = Path(__file__).resolve().parents[1]
-DEMO_DIR = Path("/opt/rumi/tenants/demo")
+TENANTS_DIR = Path("/opt/rumi/tenants")
 DEPLOY_LOCK = Path("/tmp/rumi-deploy.lock")
 TEMPLATE = "tenants/templates/docker-compose.tenant.yml.tpl"
 COMPOSE = "docker-compose.yml"
 BACKUP_DIR = ".compose-only-logging-backup"
-APP_SERVICES = ("backend-demo", "frontend-demo")
-DEMO_SERVICES = (*APP_SERVICES, "redis-demo")
+COMPOSE_ONLY_TENANTS = {"demo": "Demo", "pidegrill-preview": "Pide & Grill Preview"}
+APP_ROLES = ("backend", "frontend")
 OTHER_COMPOSE_FILES = ("compose.yml", "compose.yaml", "docker-compose.yaml", "compose.override.yml",
                        "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml")
 ENV_OVERRIDES = ("COMPOSE_FILE", "COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_PROFILES")
@@ -47,7 +47,7 @@ def occupied(path):
 
 def regular_file(path):
     if path.is_symlink() or not path.is_file():
-        raise PlanRefused("An expected Demo file is missing or indirect.")
+        raise PlanRefused("An expected tenant file is missing or indirect.")
     return path
 
 
@@ -56,26 +56,28 @@ def docker(directory, *args, data=None):
                           check=True, timeout=30).stdout
 
 
-def require_demo_scope(deploy_dir, directory):
+def require_staging_scope(deploy_dir, directory):
+    slug = directory.name
     roles = re.findall(r"^BOX_ROLE=([^\r\n]*)$", (deploy_dir / ".env").read_text(), re.MULTILINE)
-    demo = yaml.safe_load((deploy_dir / "tenants/registry.yml").read_bytes())["tenants"]["demo"]
-    scope = {"box": "staging", "managed": "scripts", "status": "active", "compose_project": "tenant-demo"}
-    if roles != ["staging"] or any(demo.get(key) != value for key, value in scope.items()):
-        raise PlanRefused("Expected the active scripts-managed staging Demo.")
+    tenant = yaml.safe_load((deploy_dir / "tenants/registry.yml").read_bytes())["tenants"][slug]
+    scope = {"box": "staging", "managed": "scripts", "status": "active", "compose_project": f"tenant-{slug}"}
+    if roles != ["staging"] or any(tenant.get(key) != value for key, value in scope.items()):
+        raise PlanRefused("Expected an active scripts-managed staging tenant.")
     if directory.resolve(strict=True) != directory:
-        raise PlanRefused("Expected the canonical Demo directory.")
+        raise PlanRefused("Expected the canonical tenant directory.")
     regular_file(directory / ".provisioned")
     regular_file(directory / ".env")
     if any(occupied(directory / name) for name in OTHER_COMPOSE_FILES):
-        raise PlanRefused("An alternate Demo Compose file is present.")
+        raise PlanRefused("An alternate tenant Compose file is present.")
     environment = docker(directory, "compose", "config", "--environment").decode()
     if any(key in os.environ or re.search(rf"^{key}=", environment, re.MULTILINE) for key in ENV_OVERRIDES):
         raise PlanRefused("A Compose selection override is present.")
 
 
-def verify_logging_only(previous, canonical):
+def verify_logging_only(previous, canonical, slug):
     allowed = copy.deepcopy(previous)
-    for service in APP_SERVICES:
+    for role in APP_ROLES:
+        service = f"{role}-{slug}"
         policy = canonical["services"][service]["logging"]
         options = policy["options"]
         if (policy.get("driver") != "json-file" or set(options) != {"max-size", "max-file"}
@@ -87,7 +89,11 @@ def verify_logging_only(previous, canonical):
             raise PlanRefused("The previous file has an independent logging policy.")
         allowed["services"][service]["logging"] = policy
     if allowed != canonical or allowed == previous:
-        raise PlanRefused("The only permitted change is adding the canonical Demo logging limits.")
+        raise PlanRefused("The only permitted change is adding the canonical app logging limits.")
+
+
+def service_names(slug):
+    return tuple(f"{role}-{slug}" for role in (*APP_ROLES, "redis"))
 
 
 def resolved_compose(directory, contents=None):
@@ -95,24 +101,25 @@ def resolved_compose(directory, contents=None):
     if contents is not None:
         args += ("-f", "-")
     model = json.loads(docker(directory, *args, "config", "--format", "json", data=contents))
-    if model.get("name") != "tenant-demo" or set(model.get("services", {})) != set(DEMO_SERVICES):
-        raise PlanRefused("The effective Compose project is outside the Demo scope.")
+    slug = directory.name
+    if model.get("name") != f"tenant-{slug}" or set(model.get("services", {})) != set(service_names(slug)):
+        raise PlanRefused("The effective Compose project is outside the tenant scope.")
     return model
 
 
 def running_images(directory, model):
     identities = {}
-    for service in DEMO_SERVICES:
+    for service in service_names(directory.name):
         container = docker(directory, "compose", "ps", "--status", "running", "-q", service).decode().strip()
         if not re.fullmatch(r"[a-f0-9]{64}", container):
-            raise PlanRefused("The Demo services must each have one running container.")
+            raise PlanRefused("The tenant services must each have one running container.")
         image = docker(directory, "inspect", "--format", "{{.Image}}", container).decode().strip()
         reference = model["services"][service]["image"]
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:_@-]+", reference):
-            raise PlanRefused("A Demo image reference is invalid.")
+            raise PlanRefused("A tenant image reference is invalid.")
         local = docker(directory, "image", "inspect", "--format", "{{.Id}}", reference).decode().strip()
         if not re.fullmatch(r"sha256:[a-f0-9]{64}", image) or image != local:
-            raise PlanRefused("A configured Demo image does not match the running image.")
+            raise PlanRefused("A configured tenant image does not match the running image.")
         identities[service] = (container, image)
     return identities
 
@@ -129,32 +136,33 @@ def file_identity(path):
 def backup_file(directory):
     folder = directory / BACKUP_DIR
     if folder.is_symlink() or not folder.is_dir() or stat.S_IMODE(folder.stat().st_mode) != 0o700:
-        raise PlanRefused("The Demo Compose backup directory is not protected.")
+        raise PlanRefused("The tenant Compose backup directory is not protected.")
     if folder.stat().st_uid != os.geteuid():
-        raise PlanRefused("The Demo Compose backup directory belongs to another user.")
+        raise PlanRefused("The tenant Compose backup directory belongs to another user.")
     return folder / COMPOSE
 
 
 def sample(deploy_dir, directory, rollback):
-    require_demo_scope(deploy_dir, directory)
+    require_staging_scope(deploy_dir, directory)
+    slug = directory.name
     path = regular_file(directory / COMPOSE)
     installed = path.read_bytes()
     identity = file_identity(path)
-    canonical = canonical_render(deploy_dir, "demo")
+    canonical = canonical_render(deploy_dir, slug)
     if rollback and installed != canonical:
-        raise PlanRefused("The installed Demo file no longer matches the canonical render.")
+        raise PlanRefused("The installed tenant file no longer matches the canonical render.")
     previous = installed
     if rollback:
         backup = regular_file(backup_file(directory))
         if file_identity(backup)[2:] != identity[2:]:
-            raise PlanRefused("The Demo Compose backup metadata differs from the installed file.")
+            raise PlanRefused("The tenant Compose backup metadata differs from the installed file.")
         previous = backup.read_bytes()
-    verify_logging_only(yaml.safe_load(previous), yaml.safe_load(canonical))
+    verify_logging_only(yaml.safe_load(previous), yaml.safe_load(canonical), slug)
     old_model, new_model = (resolved_compose(directory, contents) for contents in (previous, canonical))
-    verify_logging_only(old_model, new_model)
+    verify_logging_only(old_model, new_model, slug)
     active = new_model if rollback else old_model
     if resolved_compose(directory) != active:
-        raise PlanRefused("Default Compose discovery does not match the expected Demo file.")
+        raise PlanRefused("Default Compose discovery does not match the expected tenant file.")
     identities = running_images(directory, active)
     evidence = (rollback, digest_bytes(previous), digest_bytes(canonical), identity, active, identities)
     digest = digest_bytes(json.dumps(evidence, sort_keys=True).encode())
@@ -201,7 +209,7 @@ def preserve_previous(directory, previous, installed, identity):
     if not occupied(backup):
         os.link(previous, backup)
     if regular_file(backup).read_bytes() != installed or file_identity(backup)[2:] != identity[2:]:
-        raise PlanRefused("The existing Demo Compose backup is different.")
+        raise PlanRefused("The existing tenant Compose backup is different.")
 
 
 def publish(directory, installed, identity, candidate, expected_model, rollback):
@@ -213,7 +221,7 @@ def publish(directory, installed, identity, candidate, expected_model, rollback)
         if not rollback:
             preserve_previous(directory, previous, installed, identity)
         if file_identity(path) != identity or path.read_bytes() != installed:
-            raise PlanRefused("The Demo Compose file changed before publication.")
+            raise PlanRefused("The tenant Compose file changed before publication.")
         replacement_identity = file_identity(replacement)
         os.replace(replacement, path)
         try:
@@ -267,19 +275,22 @@ def hold_deploy_lock(path, tenant_uid):
 
 
 def regenerate(deploy_dir, directory, lock_path, rollback, digest):
+    tenant_name = COMPOSE_ONLY_TENANTS.get(directory.name)
+    if tenant_name is None:
+        raise PlanRefused("The Compose-only tenant is not allowlisted.")
     with hold_deploy_lock(lock_path, directory.stat().st_uid) as require_current:
         snapshot = sample(deploy_dir, directory, rollback)
         if snapshot != sample(deploy_dir, directory, rollback):
-            raise PlanRefused("Demo changed during the Compose-only plan.")
+            raise PlanRefused("The tenant changed during the Compose-only plan.")
         require_current()
         expected, installed, identity, candidate, expected_model = snapshot
         if digest is None:
-            print(f"Demo Compose {'rollback' if rollback else 'apply'} plan digest {expected}")
+            print(f"{tenant_name} Compose {'rollback' if rollback else 'apply'} plan digest {expected}")
         elif digest != expected:
-            raise PlanRefused("The Demo Compose plan changed. Generate a new plan.")
+            raise PlanRefused("The tenant Compose plan changed. Generate a new plan.")
         else:
             publish(directory, installed, identity, candidate, expected_model, rollback)
-            print(f"Demo Compose {'rolled back' if rollback else 'regenerated'} for normal application refresh.")
+            print(f"{tenant_name} Compose {'rolled back' if rollback else 'regenerated'} for normal application refresh.")
 
 
 def main():
@@ -289,7 +300,7 @@ def main():
     render.add_argument("slug")
     render.add_argument("--output", type=Path)
     guarded = modes.add_parser("regenerate", allow_abbrev=False)
-    guarded.add_argument("slug", choices=("demo",))
+    guarded.add_argument("slug", choices=COMPOSE_ONLY_TENANTS)
     operation = guarded.add_mutually_exclusive_group(required=True)
     operation.add_argument("--plan", action="store_true")
     operation.add_argument("--apply", metavar="DIGEST")
@@ -306,7 +317,8 @@ def main():
             digest = args.apply if args.apply is not None else args.rollback
             if digest is not None and not re.fullmatch(r"[a-f0-9]{64}", digest):
                 raise PlanRefused("Enter the complete SHA-256 plan digest.")
-            regenerate(DEPLOY_DIR, DEMO_DIR, DEPLOY_LOCK, args.plan_rollback or args.rollback is not None, digest)
+            regenerate(DEPLOY_DIR, TENANTS_DIR / args.slug, DEPLOY_LOCK,
+                       args.plan_rollback or args.rollback is not None, digest)
     except PlanRefused as refusal:
         print(str(refusal), file=sys.stderr)
         return 1

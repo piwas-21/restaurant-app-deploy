@@ -35,8 +35,8 @@ SLUG="${1:?usage: $0 <slug>   (a tenant key in tenants/registry.yml)}"
 if [[ "${2:-}" == "--runtime-branding-only" ]]; then
   exec python3 ./tenants/render-runtime-branding.py "$SLUG" "${@:3}"
 fi
-# Existing Demo can regenerate the canonical Compose file without the other
-# provisioning stages. The renderer refuses every non-logging model change.
+# Approved staging tenants can regenerate Compose without the other provisioning
+# stages. The renderer refuses every non-logging model change.
 if [[ "${2:-}" == "--compose-only" ]]; then
   exec python3 ./tenants/render_tenant_compose.py regenerate "$SLUG" "${@:3}"
 fi
