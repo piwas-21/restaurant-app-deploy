@@ -43,3 +43,73 @@ for filename, suffix in (("primary.json", ""), ("tenant.json", "-log-rotation-te
             raise SystemExit(f"{filename}/{service}: expected {wanted}, got {logging}")
         print(f"{filename}/{service} uses json-file {size} {count}")
 PY
+
+python3 -B - "$root" "$scratch" <<'PY'
+from contextlib import redirect_stdout
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import sys
+from unittest.mock import patch
+
+root, scratch = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("check_demo", root / "tenants/check-demo-log-rotation.py")
+check_demo = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check_demo)
+deploy = scratch.resolve() / "release"
+demo = scratch.resolve() / "demo"
+demo.mkdir()
+templates = deploy / "tenants/templates"
+templates.mkdir(parents=True)
+filename = "docker-compose.tenant.yml.tpl"
+shutil.copyfile(root / "tenants/templates" / filename, templates / filename)
+(deploy / "tenants/registry.yml").write_text(
+    "tenants:\n  demo: {box: staging, managed: scripts, status: active, compose_project: tenant-demo}\n"
+)
+(deploy / ".env").write_text("BOX_ROLE=staging\n")
+lock = scratch.resolve() / "deploy.lock"
+lock.touch()
+policies = check_demo.template_policies(deploy)
+backend, frontend = check_demo.SERVICES
+containers = {backend: "a" * 64, frontend: "b" * 64}
+marker = "fixture-value-for-data-redaction"
+model = {"name": "tenant-demo", "services": {
+    backend: {"environment": {"FIXTURE": marker}},
+    frontend: {"logging": policies[frontend]},
+}}
+live = {
+    containers[backend]: {"Type": "json-file", "Config": {}},
+    containers[frontend]: {"Type": "json-file", "Config": {"max-size": "20m", "max-file": "3"}},
+}
+
+
+def docker(directory, *arguments):
+    assert directory == demo
+    if arguments == ("compose", "config", "--format", "json"):
+        return json.dumps(model)
+    if arguments[:3] == ("compose", "ps", "-q"):
+        return containers[arguments[-1]]
+    assert arguments[:3] == ("inspect", "--format", "{{json .HostConfig.LogConfig}}")
+    return json.dumps(live[arguments[-1]])
+
+
+def check():
+    output = io.StringIO()
+    with patch.object(check_demo, "DEPLOY_DIR", deploy), patch.object(check_demo, "DEMO_DIR", demo), \
+         patch.object(check_demo, "DEPLOY_LOCK", lock), patch.object(check_demo, "docker", docker), \
+         redirect_stdout(output):
+        status = check_demo.main()
+    assert marker not in output.getvalue()
+    return status, json.loads(output.getvalue())
+
+
+assert check() == (2, {backend: {"generated": "missing", "running": "missing"},
+                       frontend: {"generated": "matches", "running": "different"}})
+for service in (backend, frontend):
+    model["services"][service]["logging"] = policies[service]
+    live[containers[service]] = {"Type": "json-file", "Config": policies[service]["options"]}
+assert check() == (0, {service: {"generated": "matches", "running": "matches"} for service in (backend, frontend)})
+print("Demo logging readback distinguishes the generated render from running container limits")
+PY
