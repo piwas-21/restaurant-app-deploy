@@ -178,6 +178,7 @@ image_revision() { # <image-ref> -> revision label, empty when absent/unlabeled
 
 FAILED=""
 for SLUG in $SLUGS; do
+  writer_locked=false
   if [[ "$SLUG" == demo ]]; then
     # shellcheck source=demo-writer-lock.sh
     source ./demo-writer-lock.sh
@@ -185,6 +186,15 @@ for SLUG in $SLUGS; do
       FAILED="${FAILED} ${SERVICE_KIND}-${SLUG}"
       continue
     fi
+    writer_locked=true
+  elif [[ "$SLUG" == kebabdilhan || "$SLUG" == pidegrill-preview ]]; then
+    # shellcheck source=managed-tenant-writer-lock.sh
+    source ./managed-tenant-writer-lock.sh
+    if ! acquire_managed_tenant_writer_lock "$SLUG"; then
+      FAILED="${FAILED} ${SERVICE_KIND}-${SLUG}"
+      continue
+    fi
+    writer_locked=true
   fi
   DIR="/opt/rumi/tenants/${SLUG}"
   SVC="${SERVICE_KIND}-${SLUG}"
@@ -195,7 +205,7 @@ for SLUG in $SLUGS; do
     fi
     # Registered but never provisioned on this box (or torn down): not an error.
     echo "==> skip ${SLUG}: $DIR/docker-compose.yml not present"
-    if [[ "$SLUG" == demo ]]; then exec 7<&-; fi
+    if "$writer_locked"; then exec 7<&-; fi
     continue
   fi
   echo "==> Refresh ${SVC} (${DIR})"
@@ -224,7 +234,7 @@ for SLUG in $SLUGS; do
     echo "   ERROR: refreshing ${SVC} failed" >&2
     FAILED="${FAILED} ${SVC}"
   fi
-  if [[ "$SLUG" == demo ]]; then exec 7<&-; fi
+  if "$writer_locked"; then exec 7<&-; fi
 done
 
 if [[ -n "$FAILED" ]]; then
