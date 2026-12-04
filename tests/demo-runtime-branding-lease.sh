@@ -80,7 +80,7 @@ services:
     lock.touch()
     events = []
     runtime = {command.BACKEND: old_container, command.FRONTEND: frontend}
-    controls = {"image": image, "render": True, "disturb_frontend": False}
+    controls = {"image": image, "render": True, "disturb_frontend": False, "recreate_failure": None}
     runtime_url = "https://branding.fixture.invalid/api/public/tenant-branding"
 
     def assert_locks():
@@ -95,7 +95,7 @@ services:
     def docker(project, *args):
         assert project == directory
         assert_locks()
-        if args[:5] == ("compose", "ps", "--status", "running", "-q"):
+        if args[:2] == ("compose", "ps") and args[-2] == "-q":
             return runtime[args[-1]].encode()
         if args[:3] == ("inspect", "--format", "{{.Image}}"):
             assert args[-1] == runtime[command.BACKEND]
@@ -115,7 +115,12 @@ services:
             return run_process(args, **kwargs)
         assert args == expected_up and kwargs["cwd"] == directory, (args, kwargs)
         events.append("recreate backend")
-        runtime[command.BACKEND] = new_container
+        runtime[command.BACKEND] = old_container if runtime[command.BACKEND] == new_container else new_container
+        failure = controls.pop("recreate_failure", None)
+        if failure == "exit":
+            raise subprocess.CalledProcessError(1, args)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, 210)
         if controls["disturb_frontend"]:
             runtime[command.FRONTEND] = "1" * 64
         return subprocess.CompletedProcess(args, 0)
@@ -169,12 +174,31 @@ services:
         events.clear()
         print("PASS rendering and healthy backend-only recreation share both leases and preserve frontend identity")
 
+        previous_config = (directory / ".env").read_bytes()
+        runtime_url = "https://next-branding.fixture.invalid/api/public/tenant-branding"
+        controls["recreate_failure"] = "exit"
+        with contextlib.redirect_stdout(io.StringIO()):
+            refuses(apply, "previous configuration and same-image backend were restored")
+        assert (directory / ".env").read_bytes() == previous_config
+        assert events == ["render", "recreate backend", "recreate backend"]
+        events.clear()
+        print("PASS known Compose failure restores the exact previous file and retries the pinned backend once")
+
         runtime[command.BACKEND] = old_container
         controls["disturb_frontend"] = True
         with contextlib.redirect_stdout(io.StringIO()):
             refuses(apply, "pinned backend or original frontend")
         assert events == ["render", "recreate backend"]
         print("PASS a sibling identity change is reported after recreation")
+        events.clear()
+        runtime[command.FRONTEND] = frontend
+        controls.update(disturb_frontend=False, recreate_failure="timeout")
+        runtime_url = "https://timed-branding.fixture.invalid/api/public/tenant-branding"
+        with contextlib.redirect_stdout(io.StringIO()):
+            refuses(apply, "Compose did not confirm termination")
+        assert events == ["render", "recreate backend"]
+        assert runtime_url in (directory / ".env").read_text()
+        print("PASS uncertain Compose timeout preserves the rendered files and does not redo")
 
 
 with tempfile.TemporaryDirectory() as name:

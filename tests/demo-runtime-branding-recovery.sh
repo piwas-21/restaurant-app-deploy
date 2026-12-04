@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$here/.." <<'PY'
+import contextlib
+import io
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+source = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(source / "tenants"))
+import apply_demo_runtime_branding as command
+
+first_id = "a" * 64
+second_id = "b" * 64
+frontend = "c" * 64
+pinned = "sha256:" + "d" * 64
+other_image = "sha256:" + "f" * 64
+suffix = ".bak.runtime-branding-" + "e" * 32
+old_env = b"BRANDING=old\n"
+new_env = b"BRANDING=new\n"
+old_compose = b"compose version: untouched\n"
+
+
+def refuse(call, message):
+    try:
+        call()
+    except command.PlanRefused as refusal:
+        assert message in str(refusal), refusal
+    else:
+        raise AssertionError(f"Expected refusal containing {message}")
+
+
+def exercise(directory, case):
+    directory.mkdir()
+    env = directory / ".env"
+    compose = directory / "docker-compose.yml"
+    env.write_bytes(old_env)
+    env.chmod(0o600)
+    compose.write_bytes(old_compose)
+    before = command.snapshot_branding(directory)
+    backup = directory / (env.name + suffix)
+    shutil.copy2(env, backup)
+    env.write_bytes(new_env)
+    if case == "two files":
+        shutil.copy2(compose, directory / (compose.name + suffix))
+        compose.write_bytes(b"compose version: changed too\n")
+    applied = command.snapshot_branding(directory)
+    if case == "live drift":
+        compose.write_bytes(b"compose version: unrelated writer\n")
+    if case == "tampered backup":
+        backup.write_bytes(b"BRANDING=unexpected\n")
+    if case == "indirect backup":
+        backup.unlink()
+        backup.symlink_to(compose)
+    original_backup = backup.read_bytes()
+    old_container = second_id if case == "missing backend" else first_id
+    attempted = []
+
+    def check_leases():
+        assert directory.is_dir()
+
+    def docker(_directory, *args):
+        assert _directory == directory
+        if args == ("compose", "ps", "--all", "-q", command.BACKEND):
+            return b"" if case == "missing backend" and not attempted else old_container.encode()
+        raise AssertionError(f"Unexpected Docker argument set: {args}")
+
+    def redo(_directory):
+        assert _directory == directory
+        assert env.read_bytes() == old_env and compose.read_bytes() == old_compose
+        attempted.append("backend redo")
+        if case == "redo failed":
+            raise subprocess.CalledProcessError(1, "mock compose")
+
+    expected_refusal = {
+        "two files": "requires exactly one changed file",
+        "live drift": "changed after rendering",
+        "tampered backup": "differs from the pre-render file",
+        "indirect backup": "could not be opened safely",
+        "moving tag": "image or frontend changed after failure",
+        "foreign backend": "could not be tied to the original image",
+        "redo failed": "previous file was restored. Exact backend recovery could not be verified",
+    }
+
+    def restore():
+        command.restore_failed_branding(directory, before, applied, suffix, pinned, frontend, check_leases)
+
+    with (patch.object(command, "configured_backend_image", return_value=other_image if case == "moving tag" else pinned),
+          patch.object(command, "backend_image", return_value=other_image if case == "foreign backend" else pinned),
+          patch.object(command, "running_container", return_value=frontend), patch.object(command, "docker", docker),
+          patch.object(command, "backend_identity", return_value=(second_id, pinned)),
+          patch.object(command, "recreate_backend", redo), contextlib.redirect_stdout(io.StringIO())):
+        if case in expected_refusal:
+            refuse(restore, expected_refusal[case])
+        else:
+            restore()
+    assert backup.read_bytes() == original_backup
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert not list(directory.glob(".branding-recovery.*"))
+    if case in ("success", "redo failed", "missing backend"):
+        assert env.read_bytes() == old_env and compose.read_bytes() == old_compose
+        assert attempted == ["backend redo"]
+    else:
+        assert env.read_bytes() == new_env and not attempted
+        if case == "live drift":
+            assert compose.read_bytes() == b"compose version: unrelated writer\n"
+        if case == "two files":
+            assert compose.read_bytes() == b"compose version: changed too\n"
+    print(f"PASS recovery control: {case}")
+
+
+with tempfile.TemporaryDirectory() as name:
+    for number, case in enumerate(("success", "missing backend", "two files", "live drift", "tampered backup",
+                                   "indirect backup", "moving tag", "foreign backend", "redo failed")):
+        exercise(Path(name) / str(number), case)
+PY

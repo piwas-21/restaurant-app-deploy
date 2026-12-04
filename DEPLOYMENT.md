@@ -836,9 +836,24 @@ python3 tenants/apply_demo_runtime_branding.py \
   --runtime-url https://staging.sofrapiwas.com/api/public/tenant-branding
 ```
 
-The renderer keeps the Compose and env backups when it changes those files. If
-rendering or recreation fails, retain the backups and use the readback to decide
-whether to recover the existing instance before retrying.
+The renderer keeps the Compose and env backups when it changes those files.
+If Compose returns a confirmed recreation or health error after exactly one file
+changed, the command can restore that file atomically and attempt one backend
+restart using the original image. It checks the original backup bytes and
+permissions, both currently installed files, the backend image and the frontend
+ID. The apply command still reports failure after confirming recovery. If the
+recovery restart fails, the restored file stays in place for inspection.
+
+For a renderer failure, an uncertain Compose timeout, two changed files, or a
+refused recovery, enter a separate operator recovery window before retrying.
+Hold the host deploy lock first and the Demo writer lock second. Confirm the
+current frontend and the original backend image, the renderer backup suffix and
+which installed files changed. Restore only verified backups after checking
+for intervening writes. Compose and env are separate files and their two
+replacements cannot be published atomically together. If the exact previous
+configuration is uncertain, preserve the current files and backups for review
+before recreating anything. Restart only the pinned Demo backend and read back
+its identity and health before releasing the locks.
 
 Read back `/api/tenant/partner` and `/api/frontend/version` from every active tenant.
 Confirm the footer website/email in a browser, including a tenant linked to a published
