@@ -41,10 +41,16 @@ channel_webhook_receipts` to `channels_ingress` afterward. API deployment is sep
 docker compose --env-file .env.channels-sandbox -f docker-compose.channels-sandbox.yml up -d channels-sandbox
 ```
 
-Render `channels/webhook.caddy.template` by replacing `__CHANNELS_DOMAIN__` with the approved host into
-`caddy-tenants/channels-sandbox.caddy`. Validate Caddy configuration, then reload Caddy. This is a **directory
-mount**, so reload sees the new fragment; replacing the main bind-mounted Caddyfile would require recreation.
-No existing tenant block, container, database or entitlement is changed by this standalone compose project.
+Publish the approved sandbox route from `/opt/rumi/deploy`. The helper validates and
+reloads the directory-mounted fragment under the same box lock used by tenant lifecycle commands.
+
+```bash
+source ./caddy-lifecycle.sh
+render_channels_route() {
+  sed 's|__CHANNELS_DOMAIN__|channels-sandbox.sofrapiwas.com|g' channels/webhook.caddy.template > "$1"
+}
+with_caddy_lifecycle_lock update_tenant_caddy_route channels-sandbox render_channels_route
+```
 
 ## Verify before registering the primary webhook
 
@@ -70,9 +76,11 @@ There is no raw-body/customer data store or tenant credential in this initial in
 it does not imply an order was processed. Acknowledge only when the insert commits; DB outage and rate throttling
 return 503 so Uber can retry. Same event ID with changed bytes returns 409 for investigation.
 
-Rollback: remove only `caddy-tenants/channels-sandbox.caddy` and reload Caddy; stop only this standalone compose
-project's API. Preserve its database volume. Pin the previous reviewed image to roll back code. Never use
-`down -v`, alter tenant stacks or delete receipts to recover an ingress deployment.
+For rollback, source `caddy-lifecycle.sh` and run
+`with_caddy_lifecycle_lock update_tenant_caddy_route channels-sandbox`. After the route
+removal succeeds, stop only this standalone Compose project's API. Preserve its database
+volume. Pin the previous reviewed image to roll back code. Never use `down -v`, alter
+tenant stacks or delete receipts to recover an ingress deployment.
 
 ## Enable the private console
 
@@ -97,7 +105,7 @@ not email/chat/PRs or shell arguments. Set `CHANNELS_CONSOLE_ORIGIN` to the appr
 `CHANNELS_CONSOLE_ENABLED=true`. The API validates exactly one sandbox store and refuses production Uber
 origins. Docker Compose must never print the resolved environment to logs.
 
-Update the rendered Caddy fragment from `channels/webhook.caddy.template`, validate, reload, then start
+Update the Caddy fragment with the locked route command above, then start
 only the standalone API using the new pinned image. Verify `/console/` and assets serve with no-store/CSP,
 anonymous `/api/sandbox/uber/receipts` returns 401, expired/missing callback state cannot connect, and existing
 signed webhook deduplication/tenant health remains intact. Prove the ingress role still cannot UPDATE/DELETE
@@ -232,7 +240,12 @@ Compose environment. Set these matching values:
 - Tenant `DeliveryChannels.Stores` retains the exact existing approved sandbox UUID and currency. Management
   is rejected on either side if the tenant/store identity differs.
 
-Render the current `channels/webhook.caddy.template` into the existing isolated sandbox fragment before enabling management. Its allowlist includes only `/api/tenant-management/uber` and its subtree alongside the existing sandbox paths. Validate the complete Caddy configuration and reload the directory-mounted fragment. An anonymous management request must reach the gateway and return 403 with `Cache-Control: no-store`; unrelated paths still return 404. A valid server credential with a foreign tenant/store binding must also return 403. A proxy 404 without the no-store header does not prove gateway authorization.
+Publish the current `channels/webhook.caddy.template` using the locked route command above before
+enabling management. Its allowlist includes only `/api/tenant-management/uber` and its subtree
+alongside the existing sandbox paths. An anonymous management request must reach the gateway and
+return 403 with `Cache-Control: no-store`. Unrelated paths still return 404. A valid server credential
+with a foreign tenant/store binding must also return 403. A proxy 404 without the no-store header
+does not prove gateway authorization.
 
 Preserve all existing app secrets, item identities and enrollment boundary. Validate both settings without
 printing their values, run `docker compose config --quiet`, and recreate only the isolated gateway API and

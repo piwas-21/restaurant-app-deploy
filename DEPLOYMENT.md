@@ -75,12 +75,10 @@ prod box. It is reached on the web as **`https://staging.fooderist.com`**.
 Use this environment to validate app changes before promoting them to
 production tenants.
 
-**Caddy config changes need a container RECREATE, not a reload.** The box copy of
-`Caddyfile` / `Caddyfile.staging` / tenant snippets is a bind-mounted file; `rsync` replaces the
-inode, and `caddy reload` against the mounted path is a no-op on the old inode. After merging any
-Caddy config change, run `docker compose up -d --force-recreate caddy` on the affected box (or
-re-provision the tenant) and verify with `curl -sI` that the new policy is actually served
-(example: the 2026-09-06 uploads change from immutable to `public, max-age=0, must-revalidate`).
+**Recreate Caddy after changing the main Caddyfile.** Rsync replaces the inode of the
+single-file bind mount. Use the locked recreation command under “Updating infra files”
+and verify the applied policy with `curl -sI`. Tenant snippets use a separate directory
+mount and apply through the locked tenant route update described below.
 
 **How staging differs from prod — three files only:**
 - `Caddyfile.staging` — same routing, different site address
@@ -201,8 +199,8 @@ staging box sets `COMPOSE_PROFILES=sofra` (plus `SOFRA_DOMAIN`,
 `.env`; prod sets none of them, so nothing changes there. Before enabling/updating a
 Sofra service, run `python3 ./verify-sofra-catalogue-env.py` on that box, then roll out
 with `docker compose -f docker-compose.prod.yml up -d sofra` and remember a changed
-`Caddyfile.staging` needs `up -d --force-recreate caddy` (bind-mount inode
-gotcha). Verify: `https://sofrapiwas.com/en` (200) and the RUMI staging URL
+`Caddyfile.staging` needs the locked Caddy recreation under “Updating infra files”.
+Verify `https://sofrapiwas.com/en` (200) and the RUMI staging URL
 still healthy.
 
 #### Sofra control plane (partner program — DB + migrations)
@@ -1281,6 +1279,16 @@ fixture, with the database-preserving path confirmed in its log.
 dir-mounted into Caddy so a plain `caddy reload` applies changes — the
 single-file inode gotcha does not apply here).
 
+Provisioning and teardown hold an exclusive `flock` on the box's `caddy-tenants`
+directory during route publication, validation, reload and rollback. A failed
+reload restores the prior fragment and confirms the rollback before reporting the
+original failure. Teardown stops before changing containers or data if route removal
+fails. Keep the directory inode in place so every writer takes the same lock.
+Whole-stack deployment holds this gate during Compose startup. A command that also
+needs `/tmp/rumi-deploy.lock` acquires that lock first, then the Caddy gate. A lock
+timeout means that the requested Caddy operation did not start. If rollback cannot
+be confirmed, compare Caddy's active route with the restored fragment before retrying.
+
 **Login throttle per tenant.** The backend allows 5 login attempts per 15-minute
 window **per client IP** (`RateLimiterSettings.AuthPermitLimit`) and that is the
 only active brute-force throttle on the login path, so production tenants keep
@@ -1620,7 +1628,7 @@ docker run --rm amir20/dozzle:v10.6.6 generate admin \
 ./deploy.sh                                                   # brings up the dozzle service
 # Caddyfile change (the /logs route) needs the caddy container recreated, NOT
 # just reloaded — see the warning under "Updating infra files" below for why.
-docker compose -f docker-compose.prod.yml up -d --force-recreate caddy
+./recreate-caddy.sh
 ```
 The `dozzle-users.yml` file **must exist before** the stack starts — otherwise Docker
 creates a directory at that bind-mount path and Dozzle fails to read users. See
@@ -1741,7 +1749,7 @@ docker run --rm caddy:2-alpine caddy hash-password --plaintext 'STRONG_PASSWORD_
 # "" if no such shell/compose variable exists), corrupting the hash. Escape as $$:
 #   $2a$14$Gkg.abc...   ->   $$2a$$14$$Gkg.abc...
 # Paste the ESCAPED hash into .env as DEV_PORTAL_AUTH_HASH=... (see .env.example)
-docker compose -f docker-compose.prod.yml up -d --force-recreate caddy
+./recreate-caddy.sh
 # Verify the hash reached the container unmangled (compare byte-for-byte against
 # what `caddy hash-password` printed — no warnings like `The "Xyz" variable is not
 # set` should appear in the `up` output above; that warning means the escaping was
@@ -1815,7 +1823,8 @@ reported file before removing it.
 
 - A `docker-compose.prod.yml` change takes effect on the next `./deploy.sh`.
 - A `Caddyfile` change needs the **caddy container recreated**, not just reloaded:
-  `bash .ssh/box.sh 'cd /opt/rumi/deploy && docker compose -f docker-compose.prod.yml up -d --force-recreate caddy'`.
+  `bash .ssh/box.sh 'cd /opt/rumi/deploy && ./recreate-caddy.sh'`.
+  This command uses the local Caddy image and leaves the application containers running.
   **Do not use `caddy reload`** — `sync-to-box.yml`'s rsync replaces `Caddyfile` via an
   atomic rename, which leaves the caddy container's single-file bind mount pinned to
   the *old* inode. `caddy reload` re-parses a file the container can no longer see as

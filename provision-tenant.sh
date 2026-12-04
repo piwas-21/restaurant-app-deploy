@@ -117,6 +117,12 @@ elif [[ "$REG_DB" == rumi_ci_smoke_* || "$REG_DB_ROLE" == rumi_ci_smoke_* ]]; th
   echo "ERROR: the reserved CI smoke database namespace requires the smoke controller" >&2
   exit 1
 fi
+# shellcheck source=ingress-canary-compose.sh
+source ./ingress-canary-compose.sh
+# shellcheck source=caddy-lifecycle.sh
+source ./caddy-lifecycle.sh
+demo_ingress_api_upstream "$SLUG" "$TENANT_DIR" "caddy-tenants/${SLUG}.caddy" >/dev/null
+
 # Optional box-local bootstrap identity, resolved without sourcing .env or logging it.
 if [[ -n "$REG_ADMIN_EMAIL_ENV" ]]; then
   [[ -z "$REG_ADMIN_EMAIL" ]] || { echo "ERROR: choose admin_email or admin_email_env, never both" >&2; exit 1; }
@@ -1092,8 +1098,16 @@ echo "==> Up (project tenant-${SLUG})"
 # the PREVIOUS run's marker still says provisioned, and the merge chain — which reads
 # the marker as authoritative `done` — would then decline to complete it, forever.
 # `.chain-provisioned` is the pre-2026-08-01 name; clear it too or it outvotes us.
-rm -f "${TENANT_DIR}/.provisioned" "${TENANT_DIR}/.chain-provisioned"
-(cd "$TENANT_DIR" && "${tenant_compose[@]}" up -d)
+start_tenant_services() {
+  demo_ingress_api_upstream "$SLUG" "$TENANT_DIR" "caddy-tenants/${SLUG}.caddy" >/dev/null || return 1
+  rm -f "${TENANT_DIR}/.provisioned" "${TENANT_DIR}/.chain-provisioned" || return 1
+  (cd "$TENANT_DIR" && "${tenant_compose[@]}" up -d)
+}
+if [[ "$SLUG" == demo ]]; then
+  with_caddy_lifecycle_lock start_tenant_services
+else
+  start_tenant_services
+fi
 
 echo "==> Wait for backend health (migrations + seed run on first boot)"
 for i in $(seq 1 60); do
@@ -1231,14 +1245,17 @@ else
 fi
 
 echo "==> Caddy site block + validate + reload"
-sed -e "s|__SLUG__|${SLUG}|g" \
-    -e "s|__DOMAIN__|${REG_DOMAIN}|g" \
-    ${preview_caddy[@]+"${preview_caddy[@]}"} \
-    tenants/templates/site.caddy.tpl > "caddy-tenants/${SLUG}.caddy"
-# Alias hostnames get a permanent, method-preserving redirect to the canonical origin,
-# appended to the same file so teardown still removes everything in one unlink.
-for alias in ${DOMAIN_ALIASES[@]+"${DOMAIN_ALIASES[@]}"}; do
-  cat >> "caddy-tenants/${SLUG}.caddy" <<CADDY
+render_tenant_caddy_route() {
+  local output=$1 alias upstream
+  upstream=$(demo_ingress_api_upstream "$SLUG" "$TENANT_DIR" "caddy-tenants/${SLUG}.caddy") || return 1
+  sed -e "s|reverse_proxy backend-__SLUG__:8080 {|reverse_proxy ${upstream}:8080 {|" \
+      -e "s|__SLUG__|${SLUG}|g" \
+      -e "s|__DOMAIN__|${REG_DOMAIN}|g" \
+      ${preview_caddy[@]+"${preview_caddy[@]}"} \
+      tenants/templates/site.caddy.tpl > "$output" || return 1
+  # Store the method-preserving alias redirects in the same fragment as the site.
+  for alias in ${DOMAIN_ALIASES[@]+"${DOMAIN_ALIASES[@]}"}; do
+    cat >> "$output" <<CADDY || return 1
 
 # Alias -> canonical. A redirect, not a proxy: the frontend bundle bakes
 # NEXT_PUBLIC_* for one origin (see the alias note in provision-tenant.sh).
@@ -1247,19 +1264,10 @@ ${alias} {
 	redir https://${REG_DOMAIN}{uri} 308
 }
 CADDY
-  echo "   alias: ${alias} -> https://${REG_DOMAIN}"
-done
-# The tenants dir is bind-mounted as a DIRECTORY, so the new file is already
-# visible in the container and a plain reload re-globs the imports (the
-# single-file Caddyfile inode gotcha only applies to the main Caddyfile).
-# Validate FIRST and roll the file back on failure — never force-recreate here:
-# recreating with a broken import would take down every site on the box.
-if ! $DEPLOY_COMPOSE exec caddy caddy validate --config /etc/caddy/Caddyfile; then
-  rm -f "caddy-tenants/${SLUG}.caddy"
-  echo "ERROR: rendered caddy block failed validation — removed it again; live config untouched" >&2
-  exit 1
-fi
-$DEPLOY_COMPOSE exec caddy caddy reload --config /etc/caddy/Caddyfile
+    echo "   alias: ${alias} -> https://${REG_DOMAIN}"
+  done
+}
+with_caddy_lifecycle_lock update_tenant_caddy_route "$SLUG" render_tenant_caddy_route
 
 # Printer-app onboarding bundle — the three values the tenant enters in the printer-app's
 # Settings screen. Keys are never printed here; the host agent imports them encrypted
