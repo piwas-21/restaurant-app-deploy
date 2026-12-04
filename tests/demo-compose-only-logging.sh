@@ -92,6 +92,14 @@ with patch.object(mode, "stage_file", fail_staged_write):
     else:
         raise AssertionError("the injected renderer write failure did not fail")
 assert normal_alias.read_bytes() == b"previous ordinary render\n"
+with patch.object(os, "access", return_value=False):
+    try:
+        mode.write_canonical_compose(deploy, "demo", normal_alias)
+    except mode.PlanRefused:
+        pass
+    else:
+        raise AssertionError("the writer ignored the existing file permissions")
+assert normal_alias.read_bytes() == b"previous ordinary render\n"
 mode.write_canonical_compose(deploy, "demo", normal_alias)
 assert normal_alias.is_symlink() and normal_output.read_bytes() == canonical
 assert mode.file_identity(normal_output)[2:] == normal_identity

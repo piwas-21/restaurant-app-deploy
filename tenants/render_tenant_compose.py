@@ -177,6 +177,8 @@ def write_canonical_compose(deploy_dir, slug, path):
     # the resolved destination so atomic publication keeps that path behavior.
     destination = path.resolve()
     identity = file_identity(regular_file(destination)) if occupied(destination) else None
+    if identity is not None and not os.access(destination, os.W_OK):
+        raise PlanRefused("The existing Compose file is not writable.")
     with tempfile.TemporaryDirectory(prefix=".provision-compose.", dir=destination.parent) as work:
         replacement = Path(work) / COMPOSE
         stage_file(replacement, content, identity)
