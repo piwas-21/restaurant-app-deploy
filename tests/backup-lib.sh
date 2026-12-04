@@ -123,15 +123,16 @@ check "negative window -> rc 2, never a mass-delete" "$rc" 2
 echo "bk_registry_tenants (ADR-006: managed:legacy must never enter a per-tenant loop):"
 staging="$(bk_registry_tenants staging "$REGISTRY")"
 prod="$(bk_registry_tenants prod "$REGISTRY")"
-echo "$staging" | grep -q '^obresse$' && pass "staging includes the live reseller tenant 'obresse'" \
+all_tenants="$staging"$'\n'"$prod"
+grep -Fqx -- obresse <<< "$staging" && pass "staging includes the live reseller tenant 'obresse'" \
   || bad "obresse missing from the staging list"
-echo "$staging" | grep -q '^demo$' && pass "staging includes 'demo'" || bad "demo missing"
-if echo "$staging$prod" | grep -q '^rumi$'; then
+grep -Fqx -- demo <<< "$staging" && pass "staging includes 'demo'" || bad "demo missing"
+if grep -Fqx -- rumi <<< "$all_tenants"; then
   bad "RUMI (managed:legacy) appears in a per-tenant list — it shares the MAIN compose project"
 else
   pass "RUMI is absent from BOTH boxes' lists"
 fi
-if echo "$staging" | grep -q '^smoke$'; then
+if grep -Fqx -- smoke <<< "$staging"; then
   pass "the 'smoke' fixture IS listed (status is not filtered — a missing DB is skipped at dump time)"
 else
   bad "smoke missing: status must not be used as the filter"
@@ -146,7 +147,7 @@ PY
 )"
 leaked=""
 for s in $legacy_leak; do
-  echo "$staging$prod" | grep -q "^${s}$" && leaked="$leaked $s"
+  if grep -Fqx -- "$s" <<< "$all_tenants"; then leaked="$leaked $s"; fi
 done
 [[ -z "$leaked" ]] && pass "no non-scripts tenant leaks into any box list (${legacy_leak:-none in registry})" \
   || bad "leaked:$leaked"
