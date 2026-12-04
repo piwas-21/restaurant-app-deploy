@@ -1675,6 +1675,16 @@ Compose files receive the policy. Image refreshes use the already generated file
 Confirm effective logging options, served revision and health before proceeding
 to another tenant.
 
+On the staging box, use `python3 tenants/check-demo-log-rotation.py` from
+`/opt/rumi/deploy` to compare Demo's effective Compose and running containers
+with the managed template. It reports only per-service status. Exit 2 identifies
+a missing or different policy in the generated render or running container. The
+check requires matching Compose policies, container IDs and running log options
+in two samples. Re-run it if the project changes during the check. For a
+missing render policy, schedule the normal managed regeneration. If the render
+already matches, check the exact image and use the next approved recreation of
+that service. Preserve the existing observation interval before rotation.
+
 For checkout retirement observations, record the container start and the retained
 observation interval with the classified event counts. Close each interval before
 container replacement and preserve only aggregate counts and timestamps.
@@ -1842,6 +1852,13 @@ reported file before removing it.
   changed, so it silently no-ops on the new content. Verify the fix took with
   `bash .ssh/box.sh 'cd /opt/rumi/deploy && md5sum Caddyfile && docker compose -f docker-compose.prod.yml exec caddy md5sum /etc/caddy/Caddyfile'`
   — both hashes must match.
+
+For the HSTS policy, check a frontend page, `/api/health`, a safe upload GET and
+the existing redirects using ordinary trusted HTTPS. Confirm one HSTS header
+where the edge supplies the default and preserve any upstream policy. Verify the
+Classic staging names and Demo before the broader rollout. RUMI's site picks up
+the main Caddyfile change at locked recreation. Existing managed site fragments
+pick up the template through their approved route update and guarded reload.
 
 `.env` and `app-secrets.json` are **never** synced (excluded) — edit those on the
 box directly.

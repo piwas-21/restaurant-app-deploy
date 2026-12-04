@@ -5,6 +5,7 @@
 # (/dev-portal, /logs) — those stay on the box's primary site only.
 __DOMAIN__ {
 	encode zstd gzip
+	header ?Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
 	# __PREVIEW_GUARD__
 
 	# Tenant uploads — served off the tenant's bind-mounted uploads dir via the

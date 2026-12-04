@@ -8,6 +8,7 @@
 
 www.rumirestaurant.ch {
 	encode zstd gzip
+	header ?Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
 
 	# Uploaded product/category images. handle_path strips the /uploads prefix,
 	# so /uploads/products/x.jpg -> /srv/uploads/products/x.jpg
