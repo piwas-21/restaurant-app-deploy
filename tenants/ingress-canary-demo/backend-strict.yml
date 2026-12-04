@@ -1,0 +1,8 @@
+# Staging Demo rehearsal overlay. Load only alongside backend-peer.yml.
+services:
+  backend-demo:
+    # backend-peer.yml declares this network. Compose rejects a strict-only overlay.
+    networks:
+      demo_ingress: {}
+    environment:
+      ForwardedHeaders__TrustedIngressIp: ${SOFRA_DEMO_INGRESS_CADDY_IP:?Use the same Caddy peer configured in edge.yml}

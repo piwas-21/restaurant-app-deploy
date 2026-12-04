@@ -90,16 +90,9 @@ elif [[ "$REG_DB" == rumi_ci_smoke_* || "$REG_DB_ROLE" == rumi_ci_smoke_* ]]; th
 fi
 
 echo "==> Remove Caddy site block (stops public traffic)"
-if [[ -f "caddy-tenants/${SLUG}.caddy" ]]; then
-  rm "caddy-tenants/${SLUG}.caddy"
-  # Dir mount -> removal is already visible in the container; reload re-globs
-  # the imports. Reload validates internally and keeps the old config on
-  # failure, so this can't take the box's other sites down.
-  $DEPLOY_COMPOSE exec caddy caddy reload --config /etc/caddy/Caddyfile
-  echo "   removed caddy-tenants/${SLUG}.caddy + reloaded"
-else
-  echo "   skip: no caddy block present"
-fi
+# shellcheck source=caddy-lifecycle.sh
+source ./caddy-lifecycle.sh
+with_caddy_lifecycle_lock update_tenant_caddy_route "$SLUG"
 
 echo "==> Stop tenant containers"
 if [[ -f "$TENANT_DIR/docker-compose.yml" ]]; then

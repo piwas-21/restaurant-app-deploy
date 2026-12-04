@@ -1,0 +1,14 @@
+# Staging Demo rehearsal overlay. Attach in legacy mode before switching Caddy's upstream.
+services:
+  backend-demo:
+    networks:
+      rumi:
+        gw_priority: 1
+      demo_ingress:
+        aliases:
+          - sofra-ingress-demo-backend
+
+networks:
+  demo_ingress:
+    name: sofra_ingress_demo
+    external: true
