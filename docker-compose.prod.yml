@@ -47,6 +47,8 @@ services:
       # ./Caddyfile never references this var, so the value passed on the prod box is
       # simply unused — harmless.
       STAGING_DOMAIN: "${STAGING_DOMAIN:-staging.fooderist.com}"
+      # Optional second Classic staging address. Prod's Caddyfile ignores it.
+      STAGING_APP_ALIAS: "${STAGING_APP_ALIAS:-}"
       # Sofra landing-page site addresses for Caddyfile.staging ({$SOFRA_DOMAIN} /
       # {$SOFRA_WWW_DOMAIN}). Defaults use an http:// scheme on purpose: a box that
       # doesn't set them still parses the Caddyfile and never attempts a Let's
@@ -86,6 +88,9 @@ services:
     image: ghcr.io/piwas-21/restaurant-app-frontend:${FRONTEND_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
     mem_limit: 512m
     cpus: 1.0
     environment:
@@ -104,6 +109,9 @@ services:
     image: ghcr.io/piwas-21/restaurant-app-backend:${BACKEND_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "128m", max-file: "24"}
     mem_limit: 1g
     cpus: 2.0
     environment:

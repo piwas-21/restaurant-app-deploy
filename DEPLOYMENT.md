@@ -146,6 +146,51 @@ site-address note above.
 `STAGING_*` repository secrets. Use `workflow_dispatch` for an explicit
 re-sync.
 
+### Classic staging hostname overlap
+
+Use `app-staging.sofrapiwas.com` as a second address for Classic staging.
+The staging control plane keeps `staging.sofrapiwas.com`. Before enabling the
+alias, verify its authoritative and public DNS records point to the staging
+box and that no tenant or control-plane site owns the name.
+
+1. Sync the released configuration to the staging box. Keep
+   `STAGING_DOMAIN=staging.fooderist.com` and set
+   `STAGING_APP_ALIAS=app-staging.sofrapiwas.com` in the staging-box `.env`.
+   Allow both exact HTTPS origins in the staging backend's CORS settings.
+2. On the staging box, validate the Compose configuration and the candidate
+   Caddyfile with the staging environment. Recreate Caddy to pick up the
+   environment and replaced bind-mounted file. Keep the current frontend
+   image and the existing staging provider routes in service during this step.
+
+   ```sh
+   docker compose -f docker-compose.prod.yml config --quiet
+   docker compose -f docker-compose.prod.yml run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+   docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate caddy
+   ```
+
+3. From outside the box, verify trusted TLS and health on both origins, and
+   compare the frontend and backend commits from `/api/frontend/version`.
+   Confirm the alias serves `X-Robots-Tag: noindex, nofollow, noarchive`.
+   Check uploads and SSE, the `/dev-portal` authentication challenge, and that
+   both the control-plane staging and Demo hosts still serve their workloads.
+
+   ```sh
+   ./verify-env.sh staging
+   ./verify-env.sh https://app-staging.sofrapiwas.com
+   ```
+
+The overlap does not change the frontend build's primary origin. Before
+changing `STAGING_PUBLIC_URL` and rebuilding the staging image, save the prior
+image digest, add the Google OAuth authorized origin, and verify sign-in,
+checkout callbacks, email links and E2E credentials on the new hostname.
+Check existing Stripe or other provider deliveries before changing webhook
+endpoints. Keep the old API route available during provider migration and
+verify the printer staging connection before retiring the legacy hostname.
+
+To roll back the alias before rebaking the frontend, clear `STAGING_APP_ALIAS`
+and recreate only Caddy on staging. Re-run the legacy health check. Retain the
+legacy DNS and provider endpoints throughout the overlap.
+
 ### Sofra marketing site (staging box only)
 
 The staging box also serves the Sofra landing page (`https://sofrapiwas.com`,
@@ -1581,6 +1626,41 @@ The `dozzle-users.yml` file **must exist before** the stack starts — otherwise
 creates a directory at that bind-mount path and Dozzle fails to read users. See
 `dozzle-users.example.yml` for the schema.
 
+### Application log rotation
+
+Primary and managed tenant apps use `json-file` for both Docker logs and Dozzle.
+Budget about 3 GB per backend (`128m` × `24`) and 30 MB per frontend (`10m` × `3`).
+Size-based rotation evicts the oldest files as each container reaches its limit.
+Use the tenant count and these budgets to check the Docker filesystem's available
+space before rolling out. Retained time varies with log volume and container replacement.
+[Docker logging driver documentation](https://docs.docker.com/engine/logging/drivers/json-file/)
+
+Schedule the first staging rollout before the next full-stack app deployment.
+After the config sync, use the normal pinned-image procedure and deployment lock
+to recreate a single staging app service, then verify its served revision and
+health. Docker applies logging options when it creates a container. A full-stack
+run of `deploy.sh` can apply both changed app service definitions.
+
+Check the current container's logging metadata after the rollout. For a managed
+tenant, use its Compose project, generated file and slug-suffixed service name.
+
+```bash
+container=$(docker compose -f docker-compose.prod.yml ps -q backend)
+docker inspect --format '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$container"
+# Backend should report json-file 128m 24, frontend json-file 10m 3.
+```
+
+The managed template applies during provisioning. Schedule existing tenants
+individually through the approved tenant reprovision procedure so their generated
+Compose files receive the policy. Image refreshes use the already generated files.
+Confirm effective logging options, served revision and health before proceeding
+to another tenant.
+
+For checkout retirement observations, record the container start and the retained
+observation interval with the classified event counts. Close each interval before
+container replacement and preserve only aggregate counts and timestamps.
+[Backend checkout observation issue](https://github.com/piwas-21/restaurant-app-backend/issues/159)
+
 ### Adding another operator
 
 The `generate` command above always emits a **complete** `users:` document for exactly
@@ -1680,6 +1760,30 @@ works even though the block also happens to be placed above the generic `/api/*`
 block for readability. See the comment above that block in `Caddyfile`.
 
 ---
+
+## Private repository CI runner
+
+The five jobs in `ci.yml` use GitHub's hosted Linux runner by default. When
+those jobs cannot start for the private repository, set the repository variable
+`DEPLOY_CI_RUNNER_LABEL` to an online label assigned only to the deploy test
+runner. Use a disposable Linux guest with a repository-scoped runner registration.
+Keep its storage and Docker daemon inside the guest, away from tenant hosts,
+host workspaces, and deployment credentials.
+
+Prepare the runner with Git, Bash, GNU core utilities, util-linux, ShellCheck, jq,
+Python 3 with PyYAML and venv, curl, tar, gzip, OpenSSL, and Docker Engine with
+Compose v2.
+Confirm the runner user can access Docker and create both a no-network container
+and an internal Compose network. Preload the native `postgres:16`,
+`postgres:16-alpine` and `caddy:2-alpine` fixtures when preparing a cold guest. The Gitleaks step
+checks the release archive for either Linux ARM64 or x64. The configuration
+scan runs without Actions cache storage when a dedicated runner is selected.
+
+Run the workflow on the PR head and verify all five checks and the separate
+Sonar analysis before running the normal merge gate. Keep the runner available
+for any subsequent release checks. Remove the selector and retire the guest
+after the CI window. Box sync, tenant provisioning, and scheduled checks keep
+their own workflows and credentials.
 
 ## Emergency manual deploy (CI/SSH-from-Actions unavailable)
 
@@ -1820,12 +1924,57 @@ other path went quiet, and a fallback that silently does nothing is the same def
 a different hat. Verified: a wrong secret logs `FAIL … 401` and exits 1; a missing one
 refuses before making any request.
 
+The fallback validates the sweep result before recording success. A backup alert
+that could not send or a mail sweep with failed deliveries records a failure even
+when the endpoint returned HTTP 200. An intentionally disabled retention sweep
+is logged as `SKIP` and does not count as a successful run. The log records the
+sweep, HTTP status and fixed outcome without copying the response body. Other
+requested sweeps still run, and the command exits nonzero if any sweep failed.
+
 The secret is the box `.env`'s `SOFRA_CRON_SECRET` (mapped to `CRON_SECRET` in the sofra
 container). Rotating it means rotating the GitHub Actions secret too, or the two paths
 disagree — see [rotate-secrets.md](docs/runbooks/rotate-secrets.md).
 
 The companion is a **freshness readout** on the founder's `/admin`, so a reader can see when
 each sweep last actually ran: piwas-21/sofra#209.
+
+### Weekly provisioning and token-check evidence
+
+`check-actions-freshness.py` runs outside GitHub Actions and reads the latest
+completed **scheduled** run of `provisioning-smoke.yml` and `token-check.yml`.
+A successful manual run can diagnose an incident. The monitor still waits for
+a successful scheduled run to confirm recovery.
+
+Use a separate fine-grained GitHub credential restricted to this repository
+with **Actions: read**. Store it in `/opt/rumi/.deploy-actions-read-token`,
+owned by the staging-box cron user with mode 0600. Redirect the file into
+standard input and pass the HTTPS GitHub API origin explicitly. The checker
+validates the origin before reading the credential and treats redirects as
+unavailable evidence. An off-runner scheduler with a monitored alert channel
+can also call the script.
+
+```sh
+python3 /opt/rumi/deploy/check-actions-freshness.py \
+  --api-origin https://api.github.com < /opt/rumi/.deploy-actions-read-token
+```
+
+A fresh result requires the expected probe job to have executed and passed
+in the last eight days. `MISSED` means a recent scheduled run completed with
+no runner steps. Check that run's annotations for billing or queue errors.
+`FAILED` means runner steps executed and the workflow ended unsuccessfully.
+`STALE` means there is no completed run within the window, and `UNAVAILABLE`
+means the monitor could not verify the evidence. The checker exits nonzero
+for all four conditions and prints the run link when one is available.
+
+If the staging-box crontab has verified mail delivery, add a daily entry like
+the one below. Healthy output goes to syslog and exceptions go to the
+crontab's operator mailbox. Verify that mailbox receives a controlled failing
+result before relying on the entry. If cron mail is unavailable, route its
+nonzero result through an existing off-runner alert channel.
+
+```cron
+23 18 * * * snapshot=$(python3 /opt/rumi/deploy/check-actions-freshness.py --api-origin https://api.github.com 2>&1 < /opt/rumi/.deploy-actions-read-token) && logger -t deploy-actions-freshness "$snapshot" || echo "$snapshot"
+```
 
 <a name="backups"></a>
 

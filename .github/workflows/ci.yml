@@ -1,11 +1,6 @@
 # ============================================================================
 # CI — lint + config-scan the deploy repo's infra files
 # ----------------------------------------------------------------------------
-# Until now this repo (the source of truth for box infra) had NO CI: the shell
-# scripts and the production compose went un-linted while being the live SaaS's
-# deploy surface. DEV-PHASES-PLAN §4.5 (deploy CI additions), closing the
-# D1/D9/D10 gaps in the §2 matrix for this repo.
-#
 # Gates, all on PRs + pushes to main:
 #   - shellcheck    : BLOCKING. Static analysis of every *.sh (warning severity —
 #                     the tree is already clean at this level, so it's a real gate).
@@ -13,8 +8,6 @@
 #                     one by one. Added 2026-08-18 after a real provision failed on
 #                     something no linter can see — a generated password that broke the
 #                     BACKEND's password policy, a rule living in another repo's C#.
-#                     Point 1 below ("almost nothing here a linter can check") is still
-#                     true and is exactly why this job is not a linter.
 #   - compose config: BLOCKING. `docker compose config -q` on the production
 #                     compose file. Cheap, and it is the file that deploys prod:
 #                     a YAML/interpolation error here is a broken box, discovered
@@ -27,23 +20,11 @@
 #                     scans the whole tree, so it covers a Dockerfile/Kubernetes/
 #                     Terraform file the moment one lands here.
 #
-# WHY THE GATES ARE THIN, honestly. The comment that used to sit here said "This
-# repo is PRIVATE -> Actions bills paid minutes". That is FALSE — the repo is
-# public (`gh api repos/piwas-21/restaurant-app-deploy --jq .visibility`), so its
-# Actions minutes are FREE and cost has never been a reason to keep anything out.
-# The real reasons, which are about signal rather than money:
-#   1. There is almost nothing here that a linter can check. The repo is shell
-#      scripts, a compose file, Caddyfiles and a tenant registry — no application
-#      code, no test suite, no build.
-#   2. The load-bearing gate for this repo is not CI at all, it is
-#      provisioning-smoke.yml: weekly, unmocked, it runs these very scripts against
-#      a real box and stands a real tenant up and down. That covers what a linter
-#      structurally cannot.
-#   3. What CI can add is fast structural checks, and since minutes are free the
-#      only cost of adding one is the latency of a PR. If a check is worth having,
-#      the honest answer is now "add it", not "we cannot afford it".
-# permissions: contents: read only. No box secrets are touched here (that's
-# sync-to-box.yml); this only reads + lints.
+# These checks run in the private repository. When hosted runners are unavailable,
+# DEPLOY_CI_RUNNER_LABEL selects a repository-scoped Linux runner prepared for
+# these jobs. Keep the job names, contents-only permissions and review checks.
+# The separate provisioning smoke uses a real staging fixture to verify the
+# full lifecycle, and box sync has its own workflow and credentials.
 # ============================================================================
 name: ci
 
@@ -53,6 +34,7 @@ on:
     branches: [main]
     paths:
       - "**.sh"
+      - "**.py"
       - "**.yml"
       - "**.yaml"
       - "Dockerfile*"
@@ -76,13 +58,15 @@ concurrency:
 jobs:
   shellcheck:
     name: shellcheck (*.sh)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.DEPLOY_CI_RUNNER_LABEL || 'ubuntu-latest' }}
     permissions:
       contents: read
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - name: shellcheck (preinstalled on ubuntu-latest)
+        with:
+          persist-credentials: false
+      - name: ShellCheck
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -101,12 +85,14 @@ jobs:
   # by. See tests/admin-password.sh for the measurement.
   unit_tests:
     name: script unit tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.DEPLOY_CI_RUNNER_LABEL || 'ubuntu-latest' }}
     permissions:
       contents: read
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       # Every tests/*.sh, discovered rather than listed. The step used to name
       # tests/admin-password.sh explicitly, which meant the second test file added to
       # this repo would have sat there, green, never run — the "gate that silently
@@ -128,12 +114,14 @@ jobs:
   # anything.
   config_checks:
     name: config checks (compose validate + trivy)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.DEPLOY_CI_RUNNER_LABEL || 'ubuntu-latest' }}
     permissions:
       contents: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
       # Structural validation of the file that deploys production. Unset variables
       # are warnings, not errors (compose defaults them to ""), so this fails on a
@@ -165,6 +153,7 @@ jobs:
           severity: CRITICAL,HIGH
           exit-code: "1"
           hide-progress: "true"
+          cache: ${{ vars.DEPLOY_CI_RUNNER_LABEL == '' }}
 
   # ── Secret scanning (#161) ───────────────────────────────────────────────────
   # This repo had NO secret scanner at any layer while three of the five app repos
@@ -194,13 +183,14 @@ jobs:
   #                  cannot skip it and a stale baseline is caught here.
   gitleaks:
     name: gitleaks (secret scan)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.DEPLOY_CI_RUNNER_LABEL || 'ubuntu-latest' }}
     permissions:
       contents: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          persist-credentials: false
           # Full history — the point of gitleaks over the baseline scan.
           fetch-depth: 0
       - name: Install gitleaks
@@ -212,34 +202,41 @@ jobs:
         run: |
           set -euo pipefail
           GITLEAKS_VERSION=8.21.2
-          ASSET="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          case "$RUNNER_ARCH" in
+            X64) release_arch=x64 ;;
+            ARM64) release_arch=arm64 ;;
+            *) echo "::error::Unsupported Gitleaks runner architecture: $RUNNER_ARCH"; exit 1 ;;
+          esac
+          ASSET="gitleaks_${GITLEAKS_VERSION}_linux_${release_arch}.tar.gz"
           BASE="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
-          # Downloaded to disk and CHECKSUMMED before it is unpacked, rather than piped
-          # straight into `tar`. Every action in this repo is SHA-pinned; a release asset
-          # is mutable, so piping one into `tar` and then `sudo mv`-ing the result into
-          # /usr/local/bin was the one step that trusted a name instead of a digest.
+          install_dir=$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXXXX")
+          # Verify the selected archive before unpacking it in this job's own directory.
           # `--proto '=https'` pins the scheme across REDIRECTS too, not just the first
-          # request: `-L` will happily follow a 302 to http:// otherwise, which is a
-          # downgrade on the path that installs a binary we then run as root
-          # (Sonar githubactions:S6506).
+          # request, so redirects cannot downgrade the download (Sonar githubactions:S6506).
           CURL=(curl -sSfL --proto '=https' --tlsv1.2 --retry 5 --retry-delay 3 --retry-all-errors)
-          "${CURL[@]}" -o "/tmp/${ASSET}" "${BASE}/${ASSET}"
-          "${CURL[@]}" -o /tmp/gitleaks-checksums.txt \
+          "${CURL[@]}" -o "$install_dir/$ASSET" "$BASE/$ASSET"
+          "${CURL[@]}" -o "$install_dir/checksums.txt" \
             "${BASE}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
-          ( cd /tmp && grep " ${ASSET}\$" gitleaks-checksums.txt | sha256sum -c - )
-          tar -xzf "/tmp/${ASSET}" -C /tmp gitleaks
-          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          (
+            cd "$install_dir"
+            awk -v asset="$ASSET" '$2 == asset || $2 == "*" asset { print; matches++ } END { if (matches != 1) exit 1 }' \
+              checksums.txt | sha256sum -c -
+            tar -xzf "$ASSET" gitleaks
+          )
+          printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
       - name: Run gitleaks
         run: gitleaks detect --verbose --redact --source .
 
   detect_secrets:
     name: detect-secrets (baseline parity)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.DEPLOY_CI_RUNNER_LABEL || 'ubuntu-latest' }}
     permissions:
       contents: read
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"

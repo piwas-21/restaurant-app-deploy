@@ -4,7 +4,8 @@
 #   ./verify-env.sh staging     # https://staging.fooderist.com
 #   ./verify-env.sh prod        # https://www.rumirestaurant.ch
 #   ./verify-env.sh https://any.host
-# Exit 0 iff frontend + /api/health both return 200. Prints cert + build identity.
+# Exit 0 iff the frontend and /api/health return 200, allowing one locale redirect.
+# Prints cert and build identity.
 set -uo pipefail
 
 case "${1:-}" in
@@ -22,9 +23,9 @@ DOMAIN="${HOST#https://}"
 # substitution, i.e. a subshell, so a global assigned in here would be lost.)
 probe() {
   local url="$1" out="" rc=0
-  out=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 12 "$url" 2>/dev/null) || rc=$?
-  [[ -z "$out" ]] && out="000"
-  printf '%s %s' "$out" "$rc"
+  out=$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 12 "$url" 2>/dev/null) || rc=$?
+  [[ -z "$out" ]] && out="000 "
+  printf '%s %s %s' "${out%% *}" "$rc" "${out#* }"
   return 0
 }
 
@@ -45,9 +46,19 @@ why() {
 }
 
 echo "==> $HOST"
-read -r FE FE_ERR <<<"$(probe "$HOST/")"
-read -r HE HE_ERR <<<"$(probe "$HOST/api/health")"
+read -r FE FE_ERR FE_REDIRECT <<<"$(probe "$HOST/")"
+read -r HE HE_ERR _ <<<"$(probe "$HOST/api/health")"
 echo "   frontend /        : $FE"
+if [[ "$FE" == "307" && "$FE_ERR" == "0" ]]; then
+  # curl resolves relative Location values for %{redirect_url} without following.
+  locale_path="${FE_REDIRECT#"$HOST"}"
+  if [[ "$FE_REDIRECT" == "$HOST/"* && "$locale_path" =~ ^/[a-z]{2,3}(-[a-zA-Z0-9]{2,8})*/?$ ]]; then
+    read -r FE FE_ERR _ <<<"$(probe "$FE_REDIRECT")"
+    echo "            $locale_path : $FE"
+  else
+    echo "     why: expected one same-origin locale redirect"
+  fi
+fi
 if [[ "$FE" == "000" ]]; then why "$FE_ERR"; echo "     why: $REASON"; fi
 echo "   backend  /api/health: $HE"
 if [[ "$HE" == "000" ]]; then why "$HE_ERR"; echo "     why: $REASON"; fi
@@ -60,7 +71,7 @@ echo | openssl s_client -connect "${DOMAIN}:443" -servername "$DOMAIN" 2>/dev/nu
 echo "==> build identity (/api/version)"
 curl -sS --max-time 12 "$HOST/api/version" 2>/dev/null | sed 's/^/   /'; echo
 
-if [[ "$FE" == "200" && "$HE" == "200" ]]; then
+if [[ "$FE" == "200" && "$FE_ERR" == "0" && "$HE" == "200" && "$HE_ERR" == "0" ]]; then
   echo "==> OK: $HOST is healthy"; exit 0
 else
   echo "==> FAIL: frontend=$FE api/health=$HE" >&2; exit 1
