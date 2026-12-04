@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from textwrap import indent
 
 import yaml
 
@@ -24,8 +25,15 @@ DEPLOY_LOCK = Path("/tmp/rumi-deploy.lock")
 TEMPLATE = "tenants/templates/docker-compose.tenant.yml.tpl"
 COMPOSE = "docker-compose.yml"
 BACKUP_DIR = ".compose-only-logging-backup"
-COMPOSE_ONLY_TENANTS = {"demo": "Demo", "pidegrill-preview": "Pide & Grill Preview"}
+KEBAB_SLUG = "kebabdilhan"
+COMPOSE_ONLY_TENANTS = {"demo": "Demo", "pidegrill-preview": "Pide & Grill Preview", KEBAB_SLUG: "Kebab Dilhan"}
 APP_ROLES = ("backend", "frontend")
+KEBAB_ENV_OMISSIONS = ("TenantFeatures__EnforceSauceMinimum", "TenantFeatures__OptionSetMaterializationEnabled")
+KEBAB_WORKSPACE_KEY = "TenantFeatures__ServerWorkspaceV2"
+# Docker Official Image Redis index and the exact selected Linux/amd64 manifest reviewed for this migration.
+KEBAB_REDIS_INDEX = "sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499"
+KEBAB_REDIS_MANIFEST = "sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2"
+KEBAB_REDIS_INSPECT = "[{{json .Image}},{{json .Config.Image}},{{json .ImageManifestDescriptor}}]"
 OTHER_COMPOSE_FILES = ("compose.yml", "compose.yaml", "docker-compose.yaml", "compose.override.yml",
                        "compose.override.yaml", "docker-compose.override.yml", "docker-compose.override.yaml")
 ENV_OVERRIDES = ("COMPOSE_FILE", "COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_PROFILES")
@@ -33,6 +41,14 @@ ENV_OVERRIDES = ("COMPOSE_FILE", "COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE"
 
 class PlanRefused(Exception):
     pass
+
+
+class UniqueComposeLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(node.value) != len(mapping):
+            raise PlanRefused("The Kebab Compose file contains a duplicate key.")
+        return mapping
 
 
 def canonical_render(deploy_dir, slug):
@@ -92,6 +108,31 @@ def verify_logging_only(previous, canonical, slug):
         raise PlanRefused("The only permitted change is adding the canonical app logging limits.")
 
 
+def kebab_logging_candidate(previous, template):
+    if any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken)) for token in yaml.scan(previous)):
+        raise PlanRefused("The Kebab Compose file contains YAML aliases or anchors.")
+    installed = yaml.load(previous, Loader=UniqueComposeLoader)
+    expected = yaml.load(template, Loader=UniqueComposeLoader)
+    backend = f"backend-{KEBAB_SLUG}"
+    environment = expected["services"][backend]["environment"]
+    for key in KEBAB_ENV_OMISSIONS:
+        del environment[key]
+    environment[KEBAB_WORKSPACE_KEY] = installed["services"][backend]["environment"][KEBAB_WORKSPACE_KEY]
+
+    candidate = previous
+    for role in APP_ROLES:
+        service = f"{role}-{KEBAB_SLUG}"
+        logging = {"logging": expected["services"][service].pop("logging")}
+        header = f"\n  {service}:\n".encode("ascii")
+        if candidate.count(header) != 1:
+            raise PlanRefused("The Kebab Compose service header is not in the reviewed form.")
+        block = indent(yaml.safe_dump(logging, sort_keys=False), "    ").encode()
+        candidate = candidate.replace(header, header + block, 1)
+    if installed != expected:
+        raise PlanRefused("The Kebab Compose file differs from the reviewed predecessor.")
+    return candidate
+
+
 def service_names(slug):
     return tuple(f"{role}-{slug}" for role in (*APP_ROLES, "redis"))
 
@@ -107,16 +148,35 @@ def resolved_compose(directory, contents=None):
     return model
 
 
+def verify_kebab_redis(directory, container, reference):
+    image_id, original_reference, manifest = json.loads(
+        docker(directory, "inspect", "--format", KEBAB_REDIS_INSPECT, container))
+    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+        raise PlanRefused("The running Kebab Redis local image ID is invalid.")
+    # Inspect the running image by its local ID. The image descriptor exposes the registry index.
+    index = json.loads(docker(directory, "image", "inspect", "--format", "{{json .Descriptor}}", image_id))
+    if (not isinstance(index, dict) or index.get("digest") != KEBAB_REDIS_INDEX
+            or index.get("mediaType") != "application/vnd.oci.image.index.v1+json"
+            or original_reference != reference or not isinstance(manifest, dict)
+            or manifest.get("digest") != KEBAB_REDIS_MANIFEST
+            or manifest.get("platform") != {"os": "linux", "architecture": "amd64"}):
+        raise PlanRefused("The running Kebab Redis index, selected manifest or reference is unverified.")
+    return container, image_id, index["digest"], manifest["digest"]
+
+
 def running_images(directory, model):
     identities = {}
     for service in service_names(directory.name):
         container = docker(directory, "compose", "ps", "--status", "running", "-q", service).decode().strip()
         if not re.fullmatch(r"[a-f0-9]{64}", container):
             raise PlanRefused("The tenant services must each have one running container.")
-        image = docker(directory, "inspect", "--format", "{{.Image}}", container).decode().strip()
         reference = model["services"][service]["image"]
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:_@-]+", reference):
             raise PlanRefused("A tenant image reference is invalid.")
+        if service == f"redis-{KEBAB_SLUG}":
+            identities[service] = verify_kebab_redis(directory, container, reference)
+            continue
+        image = docker(directory, "inspect", "--format", "{{.Image}}", container).decode().strip()
         local = docker(directory, "image", "inspect", "--format", "{{.Id}}", reference).decode().strip()
         if not re.fullmatch(r"sha256:[a-f0-9]{64}", image) or image != local:
             raise PlanRefused("A configured tenant image does not match the running image.")
@@ -142,6 +202,14 @@ def backup_file(directory):
     return folder / COMPOSE
 
 
+def verify_kebab_workspace(model, canonical):
+    service = f"backend-{KEBAB_SLUG}"
+    actual = model["services"][service]["environment"][KEBAB_WORKSPACE_KEY]
+    expected = canonical["services"][service]["environment"][KEBAB_WORKSPACE_KEY]
+    if actual != expected:
+        raise PlanRefused("The historical Kebab workspace setting no longer resolves to the managed value.")
+
+
 def sample(deploy_dir, directory, rollback):
     require_staging_scope(deploy_dir, directory)
     slug = directory.name
@@ -149,24 +217,29 @@ def sample(deploy_dir, directory, rollback):
     installed = path.read_bytes()
     identity = file_identity(path)
     canonical = canonical_render(deploy_dir, slug)
-    if rollback and installed != canonical:
-        raise PlanRefused("The installed tenant file no longer matches the canonical render.")
     previous = installed
     if rollback:
         backup = regular_file(backup_file(directory))
         if file_identity(backup)[2:] != identity[2:]:
             raise PlanRefused("The tenant Compose backup metadata differs from the installed file.")
         previous = backup.read_bytes()
-    verify_logging_only(yaml.safe_load(previous), yaml.safe_load(canonical), slug)
-    old_model, new_model = (resolved_compose(directory, contents) for contents in (previous, canonical))
+    candidate = kebab_logging_candidate(previous, canonical) if slug == KEBAB_SLUG else canonical
+    if rollback and installed != candidate:
+        raise PlanRefused("The installed tenant file no longer matches the approved logging render.")
+    verify_logging_only(yaml.safe_load(previous), yaml.safe_load(candidate), slug)
+    old_model, new_model = (resolved_compose(directory, contents) for contents in (previous, candidate))
     verify_logging_only(old_model, new_model, slug)
+    if slug == KEBAB_SLUG:
+        verify_kebab_workspace(old_model, resolved_compose(directory, canonical))
     active = new_model if rollback else old_model
     if resolved_compose(directory) != active:
         raise PlanRefused("Default Compose discovery does not match the expected tenant file.")
     identities = running_images(directory, active)
-    evidence = (rollback, digest_bytes(previous), digest_bytes(canonical), identity, active, identities)
+    evidence = (rollback, digest_bytes(previous), digest_bytes(candidate), identity, active, identities)
+    if slug == KEBAB_SLUG:
+        evidence += (digest_bytes(canonical),)
     digest = digest_bytes(json.dumps(evidence, sort_keys=True).encode())
-    return digest, installed, identity, previous if rollback else canonical, old_model if rollback else new_model
+    return digest, installed, identity, previous if rollback else candidate, old_model if rollback else new_model
 
 
 def stage_file(path, content, identity=None):

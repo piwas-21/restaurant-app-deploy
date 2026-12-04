@@ -93,9 +93,7 @@ jobs:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
         run: |
-          set -uo pipefail
-          echo "Files present on the box but not in this repo (report only — nothing is deleted):"
-          rsync -az --dry-run --delete --itemize-changes \
+          ./.github/scripts/report-static-sync-drift.sh \
             --exclude='.git/' \
             --exclude='.github/' \
             --exclude='.ssh/' \
@@ -111,5 +109,4 @@ jobs:
             --exclude='*.bak.*' \
             --exclude='caddy-tenants/*.caddy' \
             -e "ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes -o ConnectTimeout=15" \
-            ./ "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/rumi/deploy/" \
-            | grep '^\*deleting' || echo "  (none — the box matches the repo)"
+            ./ "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/rumi/deploy/"

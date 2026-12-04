@@ -7,7 +7,7 @@ trap 'rm -r -- "$fixture"' EXIT
 export DOCKER_HOST="unix://$fixture/absent.sock"
 unset DOCKER_CONTEXT COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
 
-for ineligible in other kebabdilhan; do
+for ineligible in other obresse; do
   if bash "$root/provision-tenant.sh" "$ineligible" --compose-only --plan > "$fixture/scope-refusal" 2>&1; then
     echo 'Compose-only mode must reject other tenants' >&2
     exit 1
@@ -57,7 +57,7 @@ shutil.copyfile(root / mode.TEMPLATE, deploy / mode.TEMPLATE)
 registry = deploy / "tenants/registry.yml"
 registry.write_text(
     f"tenants:\n  {slug}: {{box: staging, managed: scripts, status: active, compose_project: tenant-{slug}}}\n"
-    "  kebabdilhan: {box: staging, managed: scripts, status: active, compose_project: tenant-kebabdilhan}\n"
+    "  obresse: {box: staging, managed: scripts, status: active, compose_project: tenant-obresse}\n"
 )
 marker = secrets.token_urlsafe(24)
 (project / ".env").write_text(
@@ -224,7 +224,7 @@ with mode.hold_deploy_lock(shared_lock, os.geteuid()) as require_current:
 
 digest = run()
 assert len(digest) == 64 and not backup.exists()
-refuses(lambda: mode.regenerate(deploy, fixture / "kebabdilhan", lock, False, None), "not allowlisted")
+refuses(lambda: mode.regenerate(deploy, fixture / "obresse", lock, False, None), "not allowlisted")
 registry_source = registry.read_text()
 try:
     registry.write_text(registry_source.replace(f"compose_project: tenant-{slug}", "compose_project: tenant-other"))
