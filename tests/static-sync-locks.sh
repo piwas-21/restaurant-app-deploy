@@ -136,14 +136,20 @@ printf 'second release contents\n' > "$fixture/source/static"
 cmp "$fixture/source/static" "$fixture/box/static"
 
 python3 - "$repo" <<'PY'
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import yaml
 
-workflows = Path(sys.argv[1]) / ".github/workflows"
+root = Path(sys.argv[1])
+workflows = root / ".github/workflows"
+reports = {}
 for workflow in ("sync-to-box", "sync-to-staging", "sync-registry-to-staging"):
     data = yaml.safe_load((workflows / f"{workflow}.yml").read_text())
-    scripts = [step.get("run", "") for job in data["jobs"].values() for step in job["steps"]]
+    steps = [step for job in data["jobs"].values() for step in job["steps"]]
+    scripts = [step.get("run", "") for step in steps]
     (writer,) = (script for script in scripts if "locked-deploy-rsync.sh" in script)
     assert "--delete" not in writer and "--dry-run" not in writer
     assert "StrictHostKeyChecking=yes" in writer and "UserKnownHostsFile=" in writer
@@ -151,9 +157,51 @@ for workflow in ("sync-to-box", "sync-to-staging", "sync-registry-to-staging"):
     assert destination in writer
     if "registry" not in workflow:
         assert "--exclude='.github/'" in writer
-    reports = [script for script in scripts if "--delete" in script]
-    assert len(reports) == (0 if "registry" in workflow else 1)
-    assert all("rsync -az --dry-run --delete" in report and "locked-deploy-rsync.sh" not in report
-               and "StrictHostKeyChecking=yes" in report for report in reports)
+    report_steps = [step for step in steps if "report-static-sync-drift.sh" in step.get("run", "")]
+    assert len(report_steps) == (0 if "registry" in workflow else 1)
+    for report in report_steps:
+        assert report["continue-on-error"] is True
+        assert "locked-deploy-rsync.sh" not in report["run"] and "StrictHostKeyChecking=yes" in report["run"]
+        reports[workflow] = report["run"]
+
+rsync_stub = """#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$@" > "$RUMI_DRIFT_FIXTURE_ARGS"
+case "$RUMI_DRIFT_FIXTURE_MODE" in
+  clean) exit 0 ;;
+  drift) printf '%s\\n' '*deleting fixture-file' '>f fixture-update'; exit 0 ;;
+  failed) echo 'fixture rsync read error' >&2; exit 23 ;;
+  partial) echo '*deleting fixture-file'; echo 'fixture rsync read error' >&2; exit 23 ;;
+  *) exit 99 ;;
+esac
+"""
+with tempfile.TemporaryDirectory(prefix="static-drift-fixture-") as temp:
+    fixture = Path(temp)
+    stub = fixture / "rsync"
+    stub.write_text(rsync_stub)
+    stub.chmod(0o700)
+    args = fixture / "args"
+    for workflow, report in reports.items():
+        for mode, status in (("clean", 0), ("drift", 0), ("failed", 23), ("partial", 23)):
+            env = dict(os.environ, PATH=f"{fixture}:{os.environ['PATH']}",
+                       RUMI_DRIFT_FIXTURE_MODE=mode, RUMI_DRIFT_FIXTURE_ARGS=str(args),
+                       STAGING_USER="fixture", STAGING_HOST="loopback.invalid",
+                       DEPLOY_USER="fixture", DEPLOY_HOST="loopback.invalid")
+            result = subprocess.run(["bash", "-e", "-c", report], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            evidence = (workflow, mode, result.returncode, result.stdout, result.stderr)
+            assert result.returncode == status, evidence
+            assert ("no leftover static files reported" in result.stdout) == (mode == "clean"), evidence
+            assert ("*deleting fixture-file" in result.stdout) == (mode == "drift"), evidence
+            assert "fixture-update" not in result.stdout, evidence
+            assert ("::warning::Static drift report unavailable (rsync exit 23)" in result.stdout) == (mode == "failed"), evidence
+            assert ("::warning::Static drift report incomplete (rsync exit 23)" in result.stdout) == (mode == "partial"), evidence
+            assert ("fixture rsync read error" in result.stderr) == bool(status), evidence
+            actual_args = args.read_text().splitlines()
+            assert actual_args[:4] == ["-az", "--dry-run", "--delete", "--itemize-changes"], actual_args
+            assert actual_args[-2:] == ["./", "fixture@loopback.invalid:/opt/rumi/deploy/"], actual_args
+            assert {"--exclude=.env", "--exclude=app-secrets.json", "--exclude=dozzle-users.yml",
+                    "--exclude=caddy-tenants/*.caddy"} <= set(actual_args), actual_args
+            print(f"{workflow} {mode} report: exit {status}")
 PY
 printf 'Static sync locking and read-only inventory controls passed\n'
