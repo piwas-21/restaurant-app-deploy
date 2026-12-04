@@ -1,0 +1,13 @@
+# Staging Demo rehearsal overlay. Normal deployments do not load this file.
+services:
+  caddy:
+    networks:
+      rumi:
+        gw_priority: 1
+      demo_ingress:
+        ipv4_address: ${SOFRA_DEMO_INGRESS_CADDY_IP:?Reserve the Demo ingress Caddy IPv4 address}
+
+networks:
+  demo_ingress:
+    name: sofra_ingress_demo
+    external: true

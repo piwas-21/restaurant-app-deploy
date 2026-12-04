@@ -14,7 +14,6 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-COMPOSE="docker compose -f docker-compose.prod.yml"
 BE_REPO="ghcr.io/piwas-21/restaurant-app-backend"
 
 echo "==> Preflight: required config present"
@@ -24,6 +23,9 @@ echo "==> Preflight: required config present"
 # shellcheck source=tenant-feature-flags.sh
 source ./tenant-feature-flags.sh
 validate_table_account_env .env main-stack
+# shellcheck source=ingress-canary-compose.sh
+source ./ingress-canary-compose.sh
+select_edge_compose
 
 # --- BEGIN apple client id guard (extracted by tests/apple-client-id.sh) ---
 # Sign in with Apple fails CLOSED in the backend (AppleAuthSettings): with no accepted `aud`
@@ -113,7 +115,7 @@ quick_action_cutoff_warning() { # $1 = a file holding `docker compose config` ou
 
 RESOLVED_CONFIG="$(mktemp)"
 trap 'rm -f "$RESOLVED_CONFIG"' EXIT
-if $COMPOSE config > "$RESOLVED_CONFIG" 2>/dev/null; then
+if "${EDGE_COMPOSE[@]}" config > "$RESOLVED_CONFIG" 2>/dev/null; then
   apple_client_id_warning "$RESOLVED_CONFIG" >&2
   quick_action_cutoff_warning "$RESOLVED_CONFIG" >&2
 fi
@@ -142,7 +144,7 @@ echo "==> Deploying  backend=${BE_TAG}  frontend=${FE_TAG}"
 # GHCR pull: public packages need no login. If the packages are private,
 # run once:  echo "$GHCR_PAT" | docker login ghcr.io -u <user> --password-stdin
 echo "==> Pull images"
-$COMPOSE pull
+"${EDGE_COMPOSE[@]}" pull
 
 # The backend runs as a non-root user (uid/gid baked in the image, e.g. 1654).
 # app-secrets.json is mounted read-only and is written 600 by gen-secrets.sh, so
@@ -162,11 +164,18 @@ else
 fi
 
 echo "==> Up"
-$COMPOSE up -d
+# shellcheck source=caddy-lifecycle.sh
+source ./caddy-lifecycle.sh
+apply_edge_stack() {
+  require_clear_caddy_activation || return 1
+  select_edge_compose || return 1
+  "${EDGE_COMPOSE[@]}" up -d
+}
+with_caddy_lifecycle_lock apply_edge_stack
 
 echo "==> Prune dangling images"
 docker image prune -f
 
 echo "==> Status"
-$COMPOSE ps
-echo "Tail backend startup (migrations/seed):  $COMPOSE logs -f backend"
+"${EDGE_COMPOSE[@]}" ps
+echo "Tail backend startup (migrations/seed):  ${EDGE_COMPOSE[*]} logs -f backend"
