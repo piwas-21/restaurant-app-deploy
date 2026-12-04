@@ -79,11 +79,22 @@ chmod +x bin/docker
 # shellcheck source=caddy-lifecycle.sh
 source "$here/../caddy-lifecycle.sh"
 
-render() { printf '%s\n' "$contents" > "$1"; }
-broken_renderer() { render "$1"; return 1; }
-assert_calls() { [[ $(cat calls) == "$1" ]]; }
+render() {
+  local destination=$1
+  printf '%s\n' "$contents" > "$destination"
+}
+broken_renderer() {
+  local destination=$1
+  render "$destination"
+  return 1
+}
+assert_calls() {
+  local expected=$1
+  [[ $(cat calls) == "$expected" ]]
+}
 assert_state() {
-  [[ $(cat caddy-tenants/demo.caddy) == "$1" && $(cat active) == "$1" ]]
+  local expected=$1
+  [[ $(cat caddy-tenants/demo.caddy) == "$expected" && $(cat active) == "$expected" ]]
   [[ $(cat caddy-tenants/sibling.caddy) == 'other tenant' ]]
 }
 refuse() {

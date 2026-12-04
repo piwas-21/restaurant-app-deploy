@@ -61,15 +61,17 @@ TENANT_MODULES=orders
 ENV
 
 edge_phase() {
+  local compose_file=$1 ingress_ip=${2:-}
   cp "$fixture/edge.env" .env
-  if [[ -n "$1" ]]; then printf 'COMPOSE_FILE="%s"\n' "$1" >> .env; fi
-  if [[ -n "${2:-}" ]]; then printf 'SOFRA_DEMO_INGRESS_CADDY_IP=%s\n' "$2" >> .env; fi
+  if [[ -n "$compose_file" ]]; then printf 'COMPOSE_FILE="%s"\n' "$compose_file" >> .env; fi
+  if [[ -n "$ingress_ip" ]]; then printf 'SOFRA_DEMO_INGRESS_CADDY_IP=%s\n' "$ingress_ip" >> .env; fi
 }
 demo_phase() {
+  local compose_file=$1 ingress_ip=${2:-}
   cp "$fixture/demo.env" "$tenant_dir/.env"
-  if [[ -n "$1" ]]; then printf 'COMPOSE_FILE=%s\n' "$1" >> "$tenant_dir/.env"; fi
-  if [[ -n "${2:-}" ]]; then
-    printf 'SOFRA_DEMO_INGRESS_CADDY_IP=%s\n' "$2" >> "$tenant_dir/.env"
+  if [[ -n "$compose_file" ]]; then printf 'COMPOSE_FILE=%s\n' "$compose_file" >> "$tenant_dir/.env"; fi
+  if [[ -n "$ingress_ip" ]]; then
+    printf 'SOFRA_DEMO_INGRESS_CADDY_IP=%s\n' "$ingress_ip" >> "$tenant_dir/.env"
   fi
 }
 refuse() {

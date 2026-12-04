@@ -2,13 +2,15 @@
 # Resolve the existing Demo canary overlays. Source from the deploy checkout.
 
 compose_file_is_set() {
+  local env_file=$1
   [[ ${COMPOSE_FILE+x} == x ]] ||
-    { [[ -f "$1" ]] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE[[:space:]]*=' "$1"; }
+    { [[ -f "$env_file" ]] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE[[:space:]]*=' "$env_file"; }
 }
 
 demo_ingress_route_uses_peer() {
-  [[ -f "$1" ]] &&
-    grep -Eq '^[[:space:]]*reverse_proxy[[:space:]]+sofra-ingress-demo-backend:8080[[:space:]]*\{' "$1"
+  local route=$1
+  [[ -f "$route" ]] &&
+    grep -Eq '^[[:space:]]*reverse_proxy[[:space:]]+sofra-ingress-demo-backend:8080[[:space:]]*\{' "$route"
 }
 
 require_no_routed_demo_peer() {
