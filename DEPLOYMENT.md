@@ -1719,15 +1719,28 @@ Compose files receive the policy. Image refreshes use the already generated file
 Confirm effective logging options, served revision and health before proceeding
 to another tenant.
 
-For existing staging Demo, the provisioner can regenerate the generated Compose
-file from the same template as normal provisioning. This mode refuses changes
-outside the two logging sections in both the raw YAML and the resolved Compose
-model. The checked-in template, active services and local images must match the
-plan at apply time.
+For existing staging Demo and Pide & Grill Preview, the provisioner can
+regenerate the Compose file from the same template as normal provisioning.
+The tenant must be active and scripts-managed on the staging box. This mode
+refuses changes outside the two logging sections in both the raw YAML and the
+resolved Compose model. The checked-in template, active services and local
+images must match the plan at apply time.
 The mode takes the existing `/tmp/rumi-deploy.lock` nonblocking. It verifies the
 trusted sticky parent and the ownership and identity of the regular, single-link
 lock file, opens the file read-only without following links and rechecks the
-same inode before publishing.
+same inode before publishing. For Demo, it then takes the Demo writer lock on
+the Deploy checkout's `tenants/` directory and rechecks that directory at
+publication. Pide & Grill Preview uses the host deploy lock alone.
+
+Ordinary Demo provision, runtime branding, teardown and registry image refresh
+take the same writer lock. They refuse a competing writer before changing the
+Demo runtime. Retry after the other writer finishes. Refresh still processes
+other matched tenants when Demo is busy. The compatible order is the existing
+host deploy lock when the caller uses it, then the Demo writer lock, then the
+Caddy lifecycle lock when needed. Demo Compose-only takes both locks internally.
+The staging Frontend workflow directly runs Compose under the host deploy lock.
+Direct Compose and Python render calls outside these entry points remain outside
+the Demo writer lease.
 
 ```bash
 cd /opt/rumi/deploy
@@ -1735,6 +1748,11 @@ cd /opt/rumi/deploy
 ./provision-tenant.sh demo --compose-only --apply <plan-digest>
 python3 tenants/check-demo-log-rotation.py
 ```
+
+For Pide & Grill Preview, use `pidegrill-preview` in both provisioner commands.
+From `/opt/rumi/tenants/pidegrill-preview`, use `docker compose ps -q` for
+`backend-pidegrill-preview` and `frontend-pidegrill-preview`, then use the
+`docker inspect` format above to read their effective caps.
 
 This mode preserves the tenant's env, credentials, application data and Caddy
 route. It updates only the generated Compose file and retains the exact previous
