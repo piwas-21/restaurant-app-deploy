@@ -167,6 +167,7 @@ echo "==> Up"
 # shellcheck source=caddy-lifecycle.sh
 source ./caddy-lifecycle.sh
 apply_edge_stack() {
+  require_clear_caddy_activation || return 1
   select_edge_compose || return 1
   "${EDGE_COMPOSE[@]}" up -d
 }

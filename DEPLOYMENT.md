@@ -1290,12 +1290,15 @@ Whole-stack deployment holds this gate during Compose startup. A command that al
 needs `/tmp/rumi-deploy.lock` acquires that lock first, then the Caddy gate. A lock
 timeout means that the requested Caddy operation did not start. A hard interruption
 can leave a hidden transaction directory with an `activating` record. Further route
-writes stop at that record. Under the Caddy lifecycle lock, compare the effective API
+writes and controlled Caddy startup through `deploy.sh` or `recreate-caddy.sh` stop
+at that record. Under the Caddy lifecycle lock, compare the effective API
 and frontend routes with the current fragment and the saved `previous` file, then
 move the transaction directory outside `caddy-tenants` before using the guarded
-update command to restore or complete the change. A cold Caddy restart reads the
-on-disk configuration. Apply any separately synced main Caddyfile change through
-its own recreation step, then verify effective routing before resuming releases.
+update command to restore or complete the change. A Docker or host-initiated
+restart does not take this lock. The transaction validated the fragment against the
+base mounted at the time. A cold start can pick up a separately synced base, so
+validate the selected on-disk Caddyfile and recovered fragments together before
+recreating Caddy, then verify effective routing before resuming releases.
 
 **Login throttle per tenant.** The backend allows 5 login attempts per 15-minute
 window **per client IP** (`RateLimiterSettings.AuthPermitLimit`) and that is the

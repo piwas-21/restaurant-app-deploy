@@ -8,6 +8,7 @@ source ./ingress-canary-compose.sh
 source ./caddy-lifecycle.sh
 
 recreate_edge_caddy() {
+  require_clear_caddy_activation || return 1
   select_edge_compose || return 1
   # Apply the mounted configuration without pulling or recreating application services.
   "${EDGE_COMPOSE[@]}" up -d --no-deps --pull never --force-recreate caddy

@@ -10,6 +10,17 @@ with_caddy_lifecycle_lock() (
   "$@"
 ) 9< caddy-tenants
 
+# Check under the lifecycle lock before publishing a route or starting Caddy.
+require_clear_caddy_activation() {
+  local marker
+  for marker in caddy-tenants/.*.*/activating; do
+    [[ -f "$marker" ]] || continue
+    echo "ERROR: an interrupted Caddy activation needs review at '$marker'" >&2
+    return 1
+  done
+  return 0
+}
+
 caddy_exec() {
   docker compose -f docker-compose.prod.yml exec -T caddy "$@"
 }
@@ -80,14 +91,10 @@ finish_caddy_route_update() {
 # Run under with_caddy_lifecycle_lock. An optional renderer receives the output path.
 # With no renderer, remove the route. Stop before taking down the tenant on failure.
 update_tenant_caddy_route() (
-  local slug=$1 renderer=${2:-} pending marker
+  local slug=$1 renderer=${2:-} pending
   local route="caddy-tenants/$slug.caddy" restore=false reload_attempted=false
   [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{1,30}$ ]] || { echo 'ERROR: invalid Caddy tenant slug' >&2; return 1; }
-  for marker in caddy-tenants/.*.*/activating; do
-    [[ -f "$marker" ]] || continue
-    echo "ERROR: an interrupted Caddy activation needs review at '$marker'" >&2
-    return 1
-  done
+  require_clear_caddy_activation || return 1
   if [[ -L "$route" || ( -e "$route" && ! -f "$route" ) ]]; then
     echo "ERROR: refusing to replace unexpected Caddy route file '$route'" >&2
     return 1

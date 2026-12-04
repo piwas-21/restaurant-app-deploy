@@ -8,16 +8,34 @@ trap 'rm -r -- "$fixture"' EXIT
 cd "$fixture"
 mkdir bin caddy-tenants
 export PATH="$fixture/bin:$PATH"
+unset BACKEND_TAG FRONTEND_TAG IMAGE_TAG COMPOSE_FILE
+cp "$here/../"{caddy-lifecycle,deploy,ingress-canary-compose,recreate-caddy,tenant-feature-flags}.sh .
+printf 'BACKEND_TAG=fixture\nFRONTEND_TAG=fixture\n' > .env
+printf '{}\n' > app-secrets.json
 
 cat > bin/docker <<'DOCKER'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == 'compose -f docker-compose.prod.yml exec -T caddy '* ]]
+case "$*" in
+  'compose -f docker-compose.prod.yml config'|'compose -f docker-compose.prod.yml pull'|\
+  'compose -f docker-compose.prod.yml ps'|'image prune -f'|'run --rm --entrypoint sh '*) exit 0 ;;
+esac
 
 # Take a second open of the same directory as the direct operator command.
 status=0
 flock -n -E 99 caddy-tenants true || status=$?
 [[ $status == 99 ]] || { echo 'Caddy operation escaped the directory lock' >&2; exit 2; }
+case "$*" in
+  'compose -f docker-compose.prod.yml up -d')
+    printf 'stack startup %s\n' "$(cat disk.Caddyfile)" >> startup-calls
+    exit 0
+    ;;
+  'compose -f docker-compose.prod.yml up -d --no-deps --pull never --force-recreate caddy')
+    printf 'Caddy recreation %s\n' "$(cat disk.Caddyfile)" >> startup-calls
+    exit 0
+    ;;
+esac
+[[ "$*" == 'compose -f docker-compose.prod.yml exec -T caddy '* ]]
 current=absent
 if [[ -f caddy-tenants/demo.caddy ]]; then
   current=$(cat caddy-tenants/demo.caddy)
@@ -144,10 +162,27 @@ pending=$(find caddy-tenants -maxdepth 1 -type d -name '.demo.*' -print)
 [[ $(cat "$pending/previous") == replacement ]]
 refuse demo 2> interrupted.log
 grep -q 'interrupted Caddy activation needs review' interrupted.log
-# A cold start uses the already-validated on-disk fragment. Preserve the transaction
-# evidence before the operator re-opens lifecycle updates.
-cp caddy-tenants/demo.caddy active
+
+# A static sync can replace the base after the fragment has been validated against
+# the running one. Neither operator command may start Caddy while the marker exists.
+printf 'synced base\n' > disk.Caddyfile
+for script in recreate-caddy.sh deploy.sh; do
+  status=0
+  bash "$script" > "$script.log" 2>&1 || status=$?
+  [[ $status == 1 && ! -e startup-calls ]]
+  grep -Fq "$pending/activating" "$script.log"
+done
+[[ $(cat caddy-tenants/demo.caddy) == restartable && $(cat active) == replacement ]]
+assert_calls $'validate restartable\nreload restartable'
+
+# Simulate operator reconciliation, retaining the transaction evidence. Both
+# controlled paths can start again with no activation pending and use the lock.
 mv -- "$pending" crash-artifacts
+printf 'reconciled base\n' > disk.Caddyfile
+bash recreate-caddy.sh > recreate-caddy.sh.log 2>&1
+bash deploy.sh > deploy.sh.log 2>&1
+[[ $(cat startup-calls) == $'Caddy recreation reconciled base\nstack startup reconciled base' ]]
+cp caddy-tenants/demo.caddy active
 assert_state restartable
 
 : > calls
