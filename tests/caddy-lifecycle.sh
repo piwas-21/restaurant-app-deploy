@@ -12,7 +12,7 @@ export PATH="$fixture/bin:$PATH"
 cat > bin/docker <<'DOCKER'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == "compose -f docker-compose.prod.yml exec -T caddy caddy $8 --config /etc/caddy/Caddyfile" ]]
+[[ "$*" == 'compose -f docker-compose.prod.yml exec -T caddy '* ]]
 
 # Take a second open of the same directory as the direct operator command.
 status=0
@@ -22,15 +22,29 @@ current=absent
 if [[ -f caddy-tenants/demo.caddy ]]; then
   current=$(cat caddy-tenants/demo.caddy)
 fi
-printf '%s %s\n' "$8" "$current" >> calls
-
-case "$8" in
-  validate)
-    if grep -qx 'invalid' caddy-tenants/*.caddy; then
+case "$7" in
+  sh)
+    [[ "$*" == *'caddy validate --config - --adapter caddyfile'* ]]
+    shadow=${!#}
+    [[ "$shadow" == /etc/caddy/tenants/.*.*/routes/'*.caddy' ]]
+    shadow=${shadow#/etc/caddy/tenants/}
+    shadow="caddy-tenants/${shadow%/*.caddy}"
+    [[ $(cat "$shadow/sibling.caddy") == 'other tenant' ]]
+    proposed=absent
+    [[ ! -f "$shadow/demo.caddy" ]] || proposed=$(cat "$shadow/demo.caddy")
+    printf 'validate %s\n' "$proposed" >> calls
+    [[ "$current" == "$(cat active)" ]]
+    if grep -qx 'invalid' "$shadow/"*.caddy; then
       exit 1
     fi
     ;;
-  reload)
+  caddy)
+    [[ "$*" == 'compose -f docker-compose.prod.yml exec -T caddy caddy reload --config /etc/caddy/Caddyfile' ]]
+    printf 'reload %s\n' "$current" >> calls
+    if [[ -f crash-before-reload ]]; then
+      kill -KILL "$PPID"
+      exit 137
+    fi
     # Apply before simulating a lost acknowledgement to test true rollback.
     printf '%s\n' "$current" > active
     if [[ -f refuse-next-reload ]]; then
@@ -107,11 +121,34 @@ previous_files=(caddy-tenants/.demo.*/previous)
 [[ ${#previous_files[@]} == 1 ]]
 cmp -s "${previous_files[0]}" expected-original
 rm -- refuse-reloads
+refuse demo render 2> interrupted.log
+grep -q 'interrupted Caddy activation needs review' interrupted.log
+mv -- "${previous_files[0]%/previous}" rollback-artifacts
 
 : > calls
 with_caddy_lifecycle_lock update_tenant_caddy_route demo render
 assert_state replacement
 assert_calls $'validate replacement\nreload replacement'
+
+: > calls
+: > crash-before-reload
+contents=restartable
+status=0
+with_caddy_lifecycle_lock update_tenant_caddy_route demo render 2> crash.log || status=$?
+rm -- crash-before-reload
+[[ $status == 137 ]]
+[[ $(cat caddy-tenants/demo.caddy) == restartable && $(cat active) == replacement ]]
+assert_calls $'validate restartable\nreload restartable'
+pending=$(find caddy-tenants -maxdepth 1 -type d -name '.demo.*' -print)
+[[ $(cat "$pending/activating") == caddy-tenants/demo.caddy ]]
+[[ $(cat "$pending/previous") == replacement ]]
+refuse demo 2> interrupted.log
+grep -q 'interrupted Caddy activation needs review' interrupted.log
+# A cold start uses the already-validated on-disk fragment. Preserve the transaction
+# evidence before the operator re-opens lifecycle updates.
+cp caddy-tenants/demo.caddy active
+mv -- "$pending" crash-artifacts
+assert_state restartable
 
 : > calls
 with_caddy_lifecycle_lock update_tenant_caddy_route demo

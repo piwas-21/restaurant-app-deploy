@@ -1280,14 +1280,22 @@ dir-mounted into Caddy so a plain `caddy reload` applies changes — the
 single-file inode gotcha does not apply here).
 
 Provisioning and teardown hold an exclusive `flock` on the box's `caddy-tenants`
-directory during route publication, validation, reload and rollback. A failed
-reload restores the prior fragment and confirms the rollback before reporting the
-original failure. Teardown stops before changing containers or data if route removal
-fails. Keep the directory inode in place so every writer takes the same lock.
+directory during route validation, publication, reload and rollback. The helper
+validates a shadow copy of the complete imported configuration before changing an
+imported fragment. A failed reload restores the prior fragment and checks the
+rollback before reporting the original failure. Teardown stops before changing
+containers or data if route removal fails. Keep the directory inode in place so
+every writer takes the same lock.
 Whole-stack deployment holds this gate during Compose startup. A command that also
 needs `/tmp/rumi-deploy.lock` acquires that lock first, then the Caddy gate. A lock
-timeout means that the requested Caddy operation did not start. If rollback cannot
-be confirmed, compare Caddy's active route with the restored fragment before retrying.
+timeout means that the requested Caddy operation did not start. A hard interruption
+can leave a hidden transaction directory with an `activating` record. Further route
+writes stop at that record. Under the Caddy lifecycle lock, compare the effective API
+and frontend routes with the current fragment and the saved `previous` file, then
+move the transaction directory outside `caddy-tenants` before using the guarded
+update command to restore or complete the change. A cold Caddy restart reads the
+on-disk configuration. Apply any separately synced main Caddyfile change through
+its own recreation step, then verify effective routing before resuming releases.
 
 **Login throttle per tenant.** The backend allows 5 login attempts per 15-minute
 window **per client IP** (`RateLimiterSettings.AuthPermitLimit`) and that is the

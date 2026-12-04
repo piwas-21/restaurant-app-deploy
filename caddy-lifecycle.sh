@@ -10,8 +10,46 @@ with_caddy_lifecycle_lock() (
   "$@"
 ) 9< caddy-tenants
 
-caddy_config() {
-  docker compose -f docker-compose.prod.yml exec -T caddy caddy "$1" --config /etc/caddy/Caddyfile
+caddy_exec() {
+  docker compose -f docker-compose.prod.yml exec -T caddy "$@"
+}
+
+validate_tenant_caddy_candidate() {
+  local route=$1 pending=$2 fragment
+  mkdir -- "$pending/routes" || return 1
+  for fragment in caddy-tenants/*.caddy; do
+    [[ "$fragment" != "$route" && ( -e "$fragment" || -L "$fragment" ) ]] || continue
+    [[ -f "$fragment" && ! -L "$fragment" ]] || {
+      echo "ERROR: refusing to copy unexpected Caddy route file '$fragment'" >&2
+      return 1
+    }
+    cp -p -- "$fragment" "$pending/routes/" || return 1
+  done
+  if [[ -f "$pending/replacement" ]]; then
+    cp -p -- "$pending/replacement" "$pending/routes/${route##*/}" || return 1
+  fi
+
+  # Adapt the mounted base file in the running container. The shadow directory is
+  # visible through the existing bind mount but excluded from the live import.
+  caddy_exec sh -eu -c '
+    candidate=$(awk -v candidate_import="$1" '\''
+      /^[[:space:]]*import[[:space:]]+\/etc\/caddy\/tenants\/\*\.caddy[[:space:]]*$/ {
+        print "import " candidate_import
+        matched++
+        next
+      }
+      { print }
+      END { if (matched != 1) exit 1 }
+    '\'' /etc/caddy/Caddyfile) || {
+      echo "ERROR: expected one managed-tenant import in the running Caddyfile" >&2
+      exit 1
+    }
+    printf "%s\n" "$candidate" | caddy validate --config - --adapter caddyfile
+  ' sh "/etc/caddy/tenants/${pending##*/}/routes/*.caddy"
+}
+
+reload_tenant_caddy_routes() {
+  caddy_exec caddy reload --config /etc/caddy/Caddyfile
 }
 
 finish_caddy_route_update() {
@@ -29,7 +67,7 @@ finish_caddy_route_update() {
     fi
 
     # A failed exec can lose the reload acknowledgement after Caddy applies it.
-    if "$reload_attempted" && ! caddy_config reload; then
+    if "$reload_attempted" && ! reload_tenant_caddy_routes; then
       echo "ERROR: previous file restored for '$route', but Caddy did not confirm the rollback; inspect before retrying" >&2
       exit 1
     fi
@@ -42,8 +80,14 @@ finish_caddy_route_update() {
 # Run under with_caddy_lifecycle_lock. An optional renderer receives the output path.
 # With no renderer, remove the route. Stop before taking down the tenant on failure.
 update_tenant_caddy_route() (
-  local slug=$1 renderer=${2:-} pending
+  local slug=$1 renderer=${2:-} pending marker
   local route="caddy-tenants/$slug.caddy" restore=false reload_attempted=false
+  [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{1,30}$ ]] || { echo 'ERROR: invalid Caddy tenant slug' >&2; return 1; }
+  for marker in caddy-tenants/.*.*/activating; do
+    [[ -f "$marker" ]] || continue
+    echo "ERROR: an interrupted Caddy activation needs review at '$marker'" >&2
+    return 1
+  done
   if [[ -L "$route" || ( -e "$route" && ! -f "$route" ) ]]; then
     echo "ERROR: refusing to replace unexpected Caddy route file '$route'" >&2
     return 1
@@ -64,16 +108,22 @@ update_tenant_caddy_route() (
 
   if [[ -n "$renderer" ]]; then
     "$renderer" "$pending/replacement" || return 1
-    restore=true
+    [[ -f "$pending/replacement" && ! -L "$pending/replacement" ]] || return 1
+  fi
+
+  # With the same mounted base, either fragment is restartable if the updater
+  # is interrupted during publication.
+  validate_tenant_caddy_candidate "$route" "$pending" || return 1
+  printf '%s\n' "$route" > "$pending/activating" || return 1
+  restore=true
+  if [[ -n "$renderer" ]]; then
     mv -f -- "$pending/replacement" "$route" || return 1
   else
-    restore=true
     rm -- "$route" || return 1
   fi
 
-  caddy_config validate || return 1
   reload_attempted=true
-  caddy_config reload || return 1
+  reload_tenant_caddy_routes || return 1
   restore=false
   echo "   applied Caddy route update for '$slug'"
 )
