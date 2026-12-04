@@ -1761,6 +1761,30 @@ block for readability. See the comment above that block in `Caddyfile`.
 
 ---
 
+## Private repository CI runner
+
+The five jobs in `ci.yml` use GitHub's hosted Linux runner by default. When
+those jobs cannot start for the private repository, set the repository variable
+`DEPLOY_CI_RUNNER_LABEL` to an online label assigned only to the deploy test
+runner. Use a disposable Linux guest with a repository-scoped runner registration.
+Keep its storage and Docker daemon inside the guest, away from tenant hosts,
+host workspaces, and deployment credentials.
+
+Prepare the runner with Git, Bash, GNU core utilities, util-linux, ShellCheck,
+Python 3 with PyYAML and venv, curl, tar, gzip, OpenSSL, and Docker Engine with
+Compose v2.
+Confirm the runner user can access Docker and create both a no-network container
+and an internal Compose network. Preload the native `postgres:16`,
+`postgres:16-alpine` and `caddy:2-alpine` fixtures when preparing a cold guest. The Gitleaks step
+checks the release archive for either Linux ARM64 or x64. The configuration
+scan runs without Actions cache storage when a dedicated runner is selected.
+
+Run the workflow on the PR head and verify all five checks and the separate
+Sonar analysis before running the normal merge gate. Keep the runner available
+for any subsequent release checks. Remove the selector and retire the guest
+after the CI window. Box sync, tenant provisioning, and scheduled checks keep
+their own workflows and credentials.
+
 ## Emergency manual deploy (CI/SSH-from-Actions unavailable)
 
 Use an already-published `sha-<40-hex-commit>` tag available to the deploy user.
@@ -1899,6 +1923,13 @@ job nothing depends on. This script **refuses**, because it exists precisely bec
 other path went quiet, and a fallback that silently does nothing is the same defect wearing
 a different hat. Verified: a wrong secret logs `FAIL … 401` and exits 1; a missing one
 refuses before making any request.
+
+The fallback validates the sweep result before recording success. A backup alert
+that could not send or a mail sweep with failed deliveries records a failure even
+when the endpoint returned HTTP 200. An intentionally disabled retention sweep
+is logged as `SKIP` and does not count as a successful run. The log records the
+sweep, HTTP status and fixed outcome without copying the response body. Other
+requested sweeps still run, and the command exits nonzero if any sweep failed.
 
 The secret is the box `.env`'s `SOFRA_CRON_SECRET` (mapped to `CRON_SECRET` in the sofra
 container). Rotating it means rotating the GitHub Actions secret too, or the two paths

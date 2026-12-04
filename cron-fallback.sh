@@ -70,6 +70,11 @@ SECRET="$(grep -E '^SOFRA_CRON_SECRET=' .env | cut -d= -f2- | tr -d '"'"'"'' || 
 # because the other path went quiet, and a fallback that silently does nothing is the
 # same defect wearing a different hat.
 [[ -n "$SECRET" ]] || { echo "ERROR: SOFRA_CRON_SECRET not set in $(pwd)/.env — refusing to run silently" >&2; exit 1; }
+if [[ "$DRY" -eq 0 ]]; then
+  command -v python3 >/dev/null || { echo 'ERROR: python3 is required to verify sweep responses' >&2; exit 1; }
+  response_body=$(mktemp)
+  trap 'rm -- "$response_body"' EXIT
+fi
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 
@@ -84,19 +89,29 @@ for ep in "${TARGETS[@]}"; do
 
   # `--retry-all-errors` so a 5xx is retried too, not just a connection failure. The
   # endpoints are idempotent (see the measurement above), so a retry cannot double-send.
-  resp="$(curl -sS --max-time 60 --retry 3 --retry-delay 10 --retry-all-errors \
-    -X POST "$url" -H "Authorization: Bearer ${SECRET}" -w $'\n%{http_code}' 2>&1)" || true
-  code="$(printf '%s' "$resp" | tail -n1)"
-  body="$(printf '%s' "$resp" | sed '$d' | tr -d '\n' | cut -c1-300)"
-
-  if [[ "$code" == "200" ]]; then
-    log "OK   ${ep} 200 ${body}"
-  else
-    # Non-zero at the end, but keep going: one broken sweep must not stop the other three,
-    # and this is the path that runs when the other one is already down.
-    log "FAIL ${ep} ${code} ${body}"
+  # Use a seekable output file so curl discards prior failed response bodies before a retry.
+  if ! code="$(curl -sS --max-time 60 --retry 3 --retry-delay 10 --retry-all-errors \
+      -X POST "$url" -H @- -o "$response_body" -w '%{http_code}' 2>/dev/null <<< "Authorization: Bearer $SECRET")"; then
+    log "FAIL ${ep} 000 transport"
     rc=1
+    continue
   fi
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+
+  if [[ "$code" != "200" ]]; then
+    log "FAIL ${ep} ${code} http"
+  elif verdict="$(python3 ./cron-fallback-result.py "$ep" < "$response_body")"; then
+    if [[ "$verdict" == disabled ]]; then
+      log "SKIP ${ep} 200 disabled"
+    else
+      log "OK   ${ep} 200"
+    fi
+    continue
+  else
+    log "FAIL ${ep} 200 ${verdict:-response-check-failed}"
+  fi
+  # A single failed sweep must not stop the remaining targets.
+  rc=1
 done
 
 exit "$rc"
