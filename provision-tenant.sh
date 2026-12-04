@@ -121,6 +121,8 @@ fi
 source ./ingress-canary-compose.sh
 # shellcheck source=caddy-lifecycle.sh
 source ./caddy-lifecycle.sh
+# shellcheck source=tenant-caddy-route.sh
+source ./tenant-caddy-route.sh
 demo_ingress_api_upstream "$SLUG" "$TENANT_DIR" "caddy-tenants/${SLUG}.caddy" >/dev/null
 
 # Optional box-local bootstrap identity, resolved without sourcing .env or logging it.
@@ -128,15 +130,10 @@ if [[ -n "$REG_ADMIN_EMAIL_ENV" ]]; then
   [[ -z "$REG_ADMIN_EMAIL" ]] || { echo "ERROR: choose admin_email or admin_email_env, never both" >&2; exit 1; }
   REG_ADMIN_EMAIL="$(python3 resolve-tenant-admin-email.py "$REG_ADMIN_EMAIL_ENV")"
 fi
-preview_caddy=()
 if [[ "$REG_STATUS" == "preview" ]]; then
   [[ "$REG_BOX" == "staging" && ( "$REG_MODULES" == "core" || "$REG_MODULES" == "core,reservations" ) ]] \
     || { echo "ERROR: preview tenants require box: staging and modules: [core] or [core, reservations]" >&2; exit 1; }
-  preview_rules="tenants/templates/preview-guard.caddy.tpl"
-  preview_marker='^[[:space:]]*# __PREVIEW_GUARD__$'
-  [[ -s "$preview_rules" ]] && grep -q "$preview_marker" tenants/templates/site.caddy.tpl \
-    || { echo "ERROR: missing preview Caddy guard or template marker" >&2; exit 1; }
-  preview_caddy=(-e "/$preview_marker/r $preview_rules")
+  require_tenant_preview_caddy_template || exit 1
 fi
 for f in name domain db db_role compose_project frontend_tag admin_email; do
   var="REG_$(echo "$f" | tr '[:lower:]' '[:upper:]')"
@@ -1245,29 +1242,12 @@ else
 fi
 
 echo "==> Caddy site block + validate + reload"
-render_tenant_caddy_route() {
-  local output=$1 alias upstream
+render_provisioned_caddy_route() {
+  local output=$1 upstream
   upstream=$(demo_ingress_api_upstream "$SLUG" "$TENANT_DIR" "caddy-tenants/${SLUG}.caddy") || return 1
-  sed -e "s|reverse_proxy backend-__SLUG__:8080 {|reverse_proxy ${upstream}:8080 {|" \
-      -e "s|__SLUG__|${SLUG}|g" \
-      -e "s|__DOMAIN__|${REG_DOMAIN}|g" \
-      ${preview_caddy[@]+"${preview_caddy[@]}"} \
-      tenants/templates/site.caddy.tpl > "$output" || return 1
-  # Store the method-preserving alias redirects in the same fragment as the site.
-  for alias in ${DOMAIN_ALIASES[@]+"${DOMAIN_ALIASES[@]}"}; do
-    cat >> "$output" <<CADDY || return 1
-
-# Alias -> canonical. A redirect, not a proxy: the frontend bundle bakes
-# NEXT_PUBLIC_* for one origin (see the alias note in provision-tenant.sh).
-${alias} {
-	# Preserve POST bodies for printer registration, acknowledgements and telemetry.
-	redir https://${REG_DOMAIN}{uri} 308
+  render_tenant_caddy_route "$output" "$SLUG" "$REG_DOMAIN" "$REG_STATUS" "$upstream" "${DOMAIN_ALIASES[@]+"${DOMAIN_ALIASES[@]}"}"
 }
-CADDY
-    echo "   alias: ${alias} -> https://${REG_DOMAIN}"
-  done
-}
-with_caddy_lifecycle_lock update_tenant_caddy_route "$SLUG" render_tenant_caddy_route
+with_caddy_lifecycle_lock update_tenant_caddy_route "$SLUG" render_provisioned_caddy_route
 
 # Printer-app onboarding bundle — the three values the tenant enters in the printer-app's
 # Settings screen. Keys are never printed here; the host agent imports them encrypted

@@ -14,9 +14,9 @@ edge="docker-compose.prod.yml:$overlay/edge.yml"
 reserved_ip=192.0.2.23
 mkdir -p "$deploy/$overlay" "$deploy/caddy-tenants" "$deploy/tenants/templates" "$tenant_dir" "$fixture/bin"
 cp "$repo/docker-compose.prod.yml" "$repo/ingress-canary-compose.sh" \
-  "$repo/caddy-lifecycle.sh" "$repo/recreate-caddy.sh" "$deploy/"
+  "$repo/caddy-lifecycle.sh" "$repo/recreate-caddy.sh" "$repo/tenant-caddy-route.sh" "$deploy/"
 cp "$repo/$overlay/"*.yml "$deploy/$overlay/"
-cp "$repo/tenants/templates/site.caddy.tpl" "$deploy/tenants/templates/"
+cp "$repo/tenants/templates/"{site,preview-guard}.caddy.tpl "$deploy/tenants/templates/"
 sed 's/__SLUG__/demo/g' "$repo/tenants/templates/docker-compose.tenant.yml.tpl" > "$tenant_dir/docker-compose.yml"
 
 unset DOCKER_CONTEXT COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE COMPOSE_PATH_SEPARATOR
@@ -103,19 +103,17 @@ bash ./recreate-caddy.sh
 grep -Fxq 'compose -f docker-compose.prod.yml up -d --no-deps --pull never --force-recreate caddy' "$TEST_CALLS"
 
 # Exercise the exact route renderer without running provisioning or a Caddy daemon.
-awk '/^render_tenant_caddy_route\(\) \{/{capture=1} /^with_caddy_lifecycle_lock update_tenant_caddy_route/{exit} capture{print}' \
-  "$repo/provision-tenant.sh" > "$fixture/renderer.sh"
-# shellcheck disable=SC1090
-source "$fixture/renderer.sh"
-# The extracted function reads the actual provisioner variables.
-# shellcheck disable=SC2034
-SLUG=demo REG_DOMAIN=example.invalid TENANT_DIR="$tenant_dir"
-# shellcheck disable=SC2034
-preview_caddy=() DOMAIN_ALIASES=()
-render_tenant_caddy_route "$fixture/demo.legacy.caddy"
+# shellcheck source=tenant-caddy-route.sh
+source ./tenant-caddy-route.sh
+upstream=$(demo_ingress_api_upstream demo "$tenant_dir" "$route")
+render_tenant_caddy_route "$fixture/demo.legacy.caddy" demo example.invalid active "$upstream"
 sed -e 's|__SLUG__|demo|g' -e 's|__DOMAIN__|example.invalid|g' \
   tenants/templates/site.caddy.tpl > "$fixture/demo.expected.caddy"
 cmp "$fixture/demo.legacy.caddy" "$fixture/demo.expected.caddy"
+render_tenant_caddy_route "$fixture/demo.preview.caddy" demo example.invalid preview "$upstream" alias.example.invalid
+grep -Fxq $'\theader X-Robots-Tag "noindex, nofollow"' "$fixture/demo.preview.caddy"
+grep -Fxq 'alias.example.invalid {' "$fixture/demo.preview.caddy"
+grep -Fxq $'\tredir https://example.invalid{uri} 308' "$fixture/demo.preview.caddy"
 cp "$fixture/demo.legacy.caddy" "$route"
 
 edge_phase "$edge" "$reserved_ip"
@@ -132,7 +130,8 @@ demo_phase "$strict" "$reserved_ip"
 refuse 'before enabling strict ingress' demo_ingress_api_upstream demo "$tenant_dir" "$route"
 sed 's/reverse_proxy backend-demo:8080 {/reverse_proxy sofra-ingress-demo-backend:8080 {/' \
   "$fixture/demo.legacy.caddy" > "$route"
-render_tenant_caddy_route "$fixture/demo.routed.caddy"
+upstream=$(demo_ingress_api_upstream demo "$tenant_dir" "$route")
+render_tenant_caddy_route "$fixture/demo.routed.caddy" demo example.invalid active "$upstream"
 cmp "$fixture/demo.routed.caddy" "$route"
 
 sed 's/__SLUG__/demo/g' "$repo/tenants/templates/docker-compose.tenant.yml.tpl" > "$tenant_dir/replacement.yml"

@@ -89,9 +89,10 @@ finish_caddy_route_update() {
 }
 
 # Run under with_caddy_lifecycle_lock. An optional renderer receives the output path.
+# An optional additional check receives the prepared transaction directory.
 # With no renderer, remove the route. Stop before taking down the tenant on failure.
 update_tenant_caddy_route() (
-  local slug=$1 renderer=${2:-} pending
+  local slug=$1 renderer=${2:-} check_candidate=${3:-} pending
   local route="caddy-tenants/$slug.caddy" restore=false reload_attempted=false
   [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{1,30}$ ]] || { echo 'ERROR: invalid Caddy tenant slug' >&2; return 1; }
   require_clear_caddy_activation || return 1
@@ -121,6 +122,9 @@ update_tenant_caddy_route() (
   # With the same mounted base, either fragment is restartable if the updater
   # is interrupted during publication.
   validate_tenant_caddy_candidate "$route" "$pending" || return 1
+  if [[ -n "$check_candidate" ]]; then
+    "$check_candidate" "$pending" || return 1
+  fi
   printf '%s\n' "$route" > "$pending/activating" || return 1
   restore=true
   if [[ -n "$renderer" ]]; then
