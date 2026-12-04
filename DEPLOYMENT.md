@@ -818,31 +818,37 @@ URL is absent. Dynamic mode never falls back to them.
 Configure the three `SOFRA_BRAND_*` box `.env` values from `.env.example` before
 rolling either Sofra control-plane service. Release Sofra and apply its `TenantBranding`
 migration before activating tenant runtime reads. Release the matching backend/frontend, then sync this deploy release to both boxes.
-For main RUMI, recreate only the backend from the synced Compose file. For an existing
-managed tenant, use the canonical provisioning workflow's `--runtime-branding-only` mode.
-It generates the exact runtime mappings from the current template and verifies every
-unrelated Compose value is unchanged. It exits before normal credential/image, database,
-container and Caddy provisioning paths:
+For main RUMI, recreate only the backend from the synced Compose file. For other
+managed tenants, the provisioning workflow's `--runtime-branding-only` mode
+renders the exact runtime mappings from the template. It verifies all unrelated
+Compose values and exits before normal provisioning. Omit `--runtime-url` for
+production tenants to use the default branding API prefix.
+
+For staging Demo, run the combined operator command. It takes the host deploy lock
+followed by the Demo writer lock before rendering. It verifies the configured
+backend image matches the running image, then recreates only `backend-demo` from
+the local image and waits for readiness. Readback verifies the recreated backend
+has the original image and the frontend has the original container ID.
 
 ```bash
 cd /opt/rumi/deploy
-./provision-tenant.sh demo --runtime-branding-only \
+python3 tenants/apply_demo_runtime_branding.py \
   --runtime-url https://staging.sofrapiwas.com/api/public/tenant-branding
-# For production tenants, omit --runtime-url (production prefix is the default).
-# The patch backs up Compose/.env, changes only Partner__ runtime keys and the URL,
-# and refuses inactive/legacy/wrong-box tenants. It never modifies DBs, images,
-# modules, printers, Caddy, credentials, or legacy attribution values.
-cd /opt/rumi/tenants/demo
-docker compose up -d --no-deps --force-recreate --pull never backend-demo
 ```
+
+The renderer keeps the Compose and env backups when it changes those files. If
+rendering or recreation fails, retain the backups and use the readback to decide
+whether to recover the existing instance before retrying.
 
 Read back `/api/tenant/partner` and `/api/frontend/version` from every active tenant.
 Confirm the footer website/email in a browser, including a tenant linked to a published
 partner. With a staging fixture, verify publication updates an open page after a refresh,
 withdrawal and restaurant opt-out hide it, and an unknown slug yields no brand. Partner
 edits after this initial rollout require no registry PR, provisioning, rebuild or restart.
-Rollback by restoring the patch's Compose/.env backups and recreating only that backend;
-restore the previous backend image separately if needed.
+Rollback restores the renderer's Compose and env backups and recreates only that
+backend. For Demo, use a reserved host deploy and Demo writer window through
+recovery and readback. The apply command preserves the backups for that recovery.
+Restore the previous backend image separately if needed.
 
 The older registry `partner_name` / `partner_url` fields are still validated and copied by
 `provision-tenant.sh` for old images. They no longer publish new partner changes. Historical
