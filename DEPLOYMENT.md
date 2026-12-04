@@ -1730,8 +1730,11 @@ trusted sticky parent and the ownership and identity of the regular, single-link
 lock file, opens the file read-only without following links and rechecks the
 same inode before publishing. For Demo, it then takes the Demo writer lock on
 the Deploy checkout's `tenants/` directory and rechecks that directory at
-publication. Pide & Grill Preview and Kebab Dilhan use the host deploy lock
-alone.
+publication. Pide & Grill Preview and Kebab Dilhan take their respective writer
+leases next. These locks use the tracked directories under `tenants/writer-leases/`
+in the Deploy checkout so a tenant purge cannot replace the lock inode. The
+lease requires real directories under the owned checkout and refuses symlinks,
+group-writable or world-writable components, and a replaced inode.
 
 Ordinary Demo provision, runtime branding, teardown and registry image refresh
 take the same writer lock. They refuse a competing writer before changing the
@@ -1742,6 +1745,16 @@ Caddy lifecycle lock when needed. Demo Compose-only takes both locks internally.
 The staging Frontend workflow directly runs Compose under the host deploy lock.
 Direct Compose and Python render calls outside these entry points remain outside
 the Demo writer lease.
+
+Ordinary Pide & Grill Preview and Kebab Dilhan provision, runtime branding,
+teardown and registry image refresh also take their own tenant lease before
+writing. A busy Pide or Kebab lease stops only that tenant's operation. For direct
+lifecycle commands, exit 75 means the selected tenant is busy. A refresh still
+reports an aggregate failure after processing the other matching tenants. These
+leases follow the same host deploy → tenant writer → Caddy order where those
+locks apply. Sync the tracked lease directories with their owning scripts before
+resuming the supported entry points. Raw Compose and direct renderer commands
+require a separate operator writer window.
 
 ```bash
 cd /opt/rumi/deploy

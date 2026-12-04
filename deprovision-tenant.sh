@@ -93,6 +93,10 @@ if [[ "$SLUG" == demo ]]; then
   # shellcheck source=demo-writer-lock.sh
   source ./demo-writer-lock.sh
   acquire_demo_writer_lock
+elif [[ "$SLUG" == kebabdilhan || "$SLUG" == pidegrill-preview ]]; then
+  # shellcheck source=managed-tenant-writer-lock.sh
+  source ./managed-tenant-writer-lock.sh
+  acquire_managed_tenant_writer_lock "$SLUG"
 fi
 
 echo "==> Remove Caddy site block (stops public traffic)"
