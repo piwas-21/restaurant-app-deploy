@@ -81,7 +81,10 @@ refs = {role: old_model["services"][role]["image"] for role in (backend, fronten
 containers = {role: letter * 64 for role, letter in zip(refs, "abc")}
 app_images = {containers[backend]: "sha256:" + "d" * 64, containers[frontend]: "sha256:" + "e" * 64}
 local = {refs[backend]: app_images[containers[backend]], refs[frontend]: app_images[containers[frontend]]}
-redis_record = [index, refs[redis], {"digest": leaf, "platform": {"os": "linux", "architecture": "amd64"}}]
+redis_id = "sha256:" + "f" * 64
+approved_index = {"digest": index, "mediaType": "application/vnd.oci.image.index.v1+json"}
+redis_index = approved_index
+redis_record = [redis_id, refs[redis], {"digest": leaf, "platform": {"os": "linux", "architecture": "amd64"}}]
 approved_record = deepcopy(redis_record)
 
 
@@ -96,6 +99,9 @@ def docker(directory, *args, data=None):
     if args[:4] == ("image", "inspect", "--format", "{{.Id}}"):
         assert args[-1] != refs[redis], "mutable Redis was resolved"
         return local[args[-1]].encode()
+    if args[:4] == ("image", "inspect", "--format", "{{json .Descriptor}}"):
+        assert args[-1] == redis_id, "Redis descriptor was fetched by mutable tag or assumed index"
+        return json.dumps(redis_index).encode()
     if args[:2] == ("inspect", "--format") and args[-1] == containers[redis]:
         assert all(field in args[2] for field in (".Image", ".Config.Image", ".ImageManifestDescriptor"))
         return json.dumps(redis_record).encode()
@@ -121,11 +127,17 @@ def refuses(phrase, rollback=False, digest=None):
 
 digest = run()[-1]
 assert len(digest) == 64 and compose.read_bytes() == original and not backup.exists()
-for wrong in (['sha256:' + '0' * 64, *approved_record[1:]],
-              [index, 'redis:unapproved', approved_record[2]],
-              [index, refs[redis], None],
-              [index, refs[redis], dict(approved_record[2], digest='sha256:' + '0' * 64)],
-              [index, refs[redis], dict(approved_record[2], platform={"os": "linux", "architecture": "arm64"})]):
+for wrong_index in (None, dict(approved_index, digest='sha256:' + '0' * 64),
+                    dict(approved_index, mediaType='application/vnd.oci.image.manifest.v1+json')):
+    redis_index = wrong_index
+    refuses("Redis index, selected manifest or reference is unverified", digest=digest)
+redis_index = approved_index
+redis_record[0] = "redis:mutable"
+refuses("Redis local image ID is invalid", digest=digest)
+for wrong in ([redis_id, 'redis:unapproved', approved_record[2]],
+              [redis_id, refs[redis], None],
+              [redis_id, refs[redis], dict(approved_record[2], digest='sha256:' + '0' * 64)],
+              [redis_id, refs[redis], dict(approved_record[2], platform={"os": "linux", "architecture": "arm64"})]):
     redis_record[:] = wrong
     refuses("Redis index, selected manifest or reference is unverified", digest=digest)
 redis_record[:] = approved_record

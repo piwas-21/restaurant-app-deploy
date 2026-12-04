@@ -149,12 +149,19 @@ def resolved_compose(directory, contents=None):
 
 
 def verify_kebab_redis(directory, container, reference):
-    index, original_reference, manifest = json.loads(docker(directory, "inspect", "--format", KEBAB_REDIS_INSPECT, container))
-    if (index != KEBAB_REDIS_INDEX or original_reference != reference or not isinstance(manifest, dict)
+    image_id, original_reference, manifest = json.loads(
+        docker(directory, "inspect", "--format", KEBAB_REDIS_INSPECT, container))
+    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+        raise PlanRefused("The running Kebab Redis local image ID is invalid.")
+    # Inspect the running image by its local ID. The image descriptor exposes the registry index.
+    index = json.loads(docker(directory, "image", "inspect", "--format", "{{json .Descriptor}}", image_id))
+    if (not isinstance(index, dict) or index.get("digest") != KEBAB_REDIS_INDEX
+            or index.get("mediaType") != "application/vnd.oci.image.index.v1+json"
+            or original_reference != reference or not isinstance(manifest, dict)
             or manifest.get("digest") != KEBAB_REDIS_MANIFEST
             or manifest.get("platform") != {"os": "linux", "architecture": "amd64"}):
         raise PlanRefused("The running Kebab Redis index, selected manifest or reference is unverified.")
-    return container, index, manifest["digest"]
+    return container, image_id, index["digest"], manifest["digest"]
 
 
 def running_images(directory, model):
