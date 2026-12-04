@@ -1985,6 +1985,8 @@ plane and verify a scheduled `200` in `/opt/rumi/cron-fallback.log`:
 
 `go-live` runs half-hourly because a tenant waiting to be announced is waiting on it; the
 other three are daily, offset by hours from the Actions runs.
+Each sweep records one outcome when the crontab sends stdout to the configured log file.
+Interactive runs write the outcome to both the terminal and the log.
 
 ### Is double-firing safe? Measured, not assumed
 

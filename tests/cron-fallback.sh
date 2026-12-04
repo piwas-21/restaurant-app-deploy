@@ -129,4 +129,19 @@ grep -q 'FAIL retention 503 http$' stdout
 SWEEP_MODE=transport run 1 retention
 grep -q 'FAIL retention 000 transport$' stdout
 
+if [[ -e /proc/self/fd/1 ]]; then
+  # Match the Linux box crontab, including stderr and an already existing log.
+  printf 'earlier outcome\n' > "$CRON_FALLBACK_LOG"
+  : > "$CALL_LOG"
+  bash ./cron-fallback.sh go-live >> "$CRON_FALLBACK_LOG" 2>&1
+  status=0
+  SWEEP_MODE=http bash ./cron-fallback.sh retention >> "$CRON_FALLBACK_LOG" 2>&1 || status=$?
+  [[ $status == 1 ]]
+  [[ $(cat "$CALL_LOG") == $'go-live\nretention' ]]
+  [[ $(wc -l < "$CRON_FALLBACK_LOG") -eq 3 ]]
+  [[ $(head -n 1 "$CRON_FALLBACK_LOG") == 'earlier outcome' ]]
+  grep -q 'OK   go-live 200$' "$CRON_FALLBACK_LOG"
+  grep -q 'FAIL retention 503 http$' "$CRON_FALLBACK_LOG"
+fi
+
 echo 'Cron fallback response tests passed'
