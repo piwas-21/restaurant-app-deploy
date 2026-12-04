@@ -178,6 +178,14 @@ image_revision() { # <image-ref> -> revision label, empty when absent/unlabeled
 
 FAILED=""
 for SLUG in $SLUGS; do
+  if [[ "$SLUG" == demo ]]; then
+    # shellcheck source=demo-writer-lock.sh
+    source ./demo-writer-lock.sh
+    if ! acquire_demo_writer_lock; then
+      FAILED="${FAILED} ${SERVICE_KIND}-${SLUG}"
+      continue
+    fi
+  fi
   DIR="/opt/rumi/tenants/${SLUG}"
   SVC="${SERVICE_KIND}-${SLUG}"
   if [[ ! -f "$DIR/docker-compose.yml" ]]; then
@@ -187,6 +195,7 @@ for SLUG in $SLUGS; do
     fi
     # Registered but never provisioned on this box (or torn down): not an error.
     echo "==> skip ${SLUG}: $DIR/docker-compose.yml not present"
+    if [[ "$SLUG" == demo ]]; then exec 7<&-; fi
     continue
   fi
   echo "==> Refresh ${SVC} (${DIR})"
@@ -215,6 +224,7 @@ for SLUG in $SLUGS; do
     echo "   ERROR: refreshing ${SVC} failed" >&2
     FAILED="${FAILED} ${SVC}"
   fi
+  if [[ "$SLUG" == demo ]]; then exec 7<&-; fi
 done
 
 if [[ -n "$FAILED" ]]; then

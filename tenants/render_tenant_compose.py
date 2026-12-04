@@ -266,12 +266,34 @@ def hold_deploy_lock(path, tenant_uid):
         os.close(parent)
 
 
+@contextmanager
+def hold_demo_writer(deploy_dir):
+    path = deploy_dir / "tenants"
+    writer = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise PlanRefused("Could not acquire the Demo writer lock; retry after the current writer finishes.") from error
+
+        def require_current():
+            if lock_identity(os.stat(path, follow_symlinks=False)) != lock_identity(os.fstat(writer)):
+                raise PlanRefused("The Demo writer lock directory changed.")
+
+        require_current()
+        yield require_current
+    finally:
+        os.close(writer)
+
+
 def regenerate(deploy_dir, directory, lock_path, rollback, digest):
-    with hold_deploy_lock(lock_path, directory.stat().st_uid) as require_current:
+    with (hold_deploy_lock(lock_path, directory.stat().st_uid) as require_current,
+          hold_demo_writer(deploy_dir) as require_demo_writer):
         snapshot = sample(deploy_dir, directory, rollback)
         if snapshot != sample(deploy_dir, directory, rollback):
             raise PlanRefused("Demo changed during the Compose-only plan.")
         require_current()
+        require_demo_writer()
         expected, installed, identity, candidate, expected_model = snapshot
         if digest is None:
             print(f"Demo Compose {'rollback' if rollback else 'apply'} plan digest {expected}")

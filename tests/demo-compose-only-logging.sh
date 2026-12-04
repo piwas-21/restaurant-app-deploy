@@ -214,6 +214,25 @@ assert len(digest) == 64 and not backup.exists()
 with lock.open("rb") as held:
     fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
     refuses(lambda: run(digest=digest), "temporarily unavailable")
+# Hold the same directory inode as the shell entry points. Refuse before sampling Compose.
+writer_fd = os.open(deploy / "tenants", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    fcntl.flock(writer_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with patch.object(mode, "sample", side_effect=AssertionError("sampled under contention")):
+        refuses(lambda: run(digest=digest), "acquire the Demo writer lock")
+finally:
+    os.close(writer_fd)
+
+
+def require_writer_order(*arguments, **keywords):
+    with lock.open("rb") as observer:
+        refuses(lambda: fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB), "temporarily unavailable")
+    return real_hold_demo_writer(*arguments, **keywords)
+
+
+real_hold_demo_writer = mode.hold_demo_writer
+with patch.object(mode, "hold_demo_writer", require_writer_order):
+    assert run() == digest
 refuses(lambda: run(digest="0" * 64), "plan changed")
 assert base.read_bytes() == original and not backup.exists()
 

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Source from the deploy checkout. Order: existing deploy lock, Demo writer, Caddy.
+# The deploy checkout's tenants directory stays in place during static sync and teardown.
+acquire_demo_writer_lock() {
+  local status=0
+  if [[ ! -d tenants || -L tenants ]]; then
+    echo 'ERROR: Demo writer lock requires the deploy tenants directory' >&2
+    return 1
+  fi
+  # Operator-supplied descriptors must stay open. Published deploy and Caddy locks use 8 and 9.
+  if { : <&7; } 2>/dev/null; then
+    echo 'ERROR: descriptor 7 is already in use before acquiring the Demo writer lock' >&2
+    return 1
+  fi
+  exec 7< tenants || return 1
+  flock -n -E 99 7 || status=$?
+  if (( status != 0 )); then
+    exec 7<&-
+    echo 'ERROR: could not acquire the Demo writer lock; retry after the current writer finishes' >&2
+    return "$status"
+  fi
+  if [[ ! -d tenants || -L tenants || ( -d /proc/self/fd && ! tenants -ef /proc/self/fd/7 ) ]]; then
+    exec 7<&-
+    echo 'ERROR: the Demo writer lock directory changed while acquiring it' >&2
+    return 1
+  fi
+}
