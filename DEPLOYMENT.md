@@ -1758,8 +1758,9 @@ From `/opt/rumi/tenants/pidegrill-preview`, use `docker compose ps -q` for
 For Kebab Dilhan, use `kebabdilhan` in both provisioner commands. The plan
 requires the reviewed historical Compose shape and inserts the template's
 app logging policy while retaining the original bytes and Redis service.
-The Redis container must match the approved Docker Official Image index and
-selected Linux/amd64 manifest. The mutable Compose reference is preserved.
+Docker must report the approved Redis OCI index on the running image and the
+approved Linux/amd64 manifest on its container. The mutable Compose reference
+is preserved.
 Plan again after any service or image change and investigate a manifest
 mismatch before applying. Read back the app logging caps with the same
 per-service commands after the normal app refresh.
