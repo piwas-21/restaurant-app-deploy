@@ -15,6 +15,7 @@ from unittest.mock import patch
 source = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(source / "tenants"))
 import apply_demo_runtime_branding as command
+import demo_branding_model as scope
 
 first_id = "a" * 64
 second_id = "b" * 64
@@ -38,19 +39,23 @@ def refuse(call, message):
 
 def exercise(directory, case):
     directory.mkdir()
+    demo = directory / "demo"
+    demo.mkdir()
+    directory = demo
     env = directory / ".env"
     compose = directory / "docker-compose.yml"
     env.write_bytes(old_env)
     env.chmod(0o600)
     compose.write_bytes(old_compose)
-    before = command.snapshot_branding(directory)
+    before = command.BrandingState(command.snapshot_branding(directory), {"fixture": "old effective model"})
     backup = directory / (env.name + suffix)
     shutil.copy2(env, backup)
     env.write_bytes(new_env)
     if case == "two files":
         shutil.copy2(compose, directory / (compose.name + suffix))
         compose.write_bytes(b"compose version: changed too\n")
-    applied = command.snapshot_branding(directory)
+    applied = command.BrandingState(command.snapshot_branding(directory), {"fixture": "new effective model"})
+    backups = command.read_verified_backups(directory, before.files, applied.files, suffix)
     if case == "live drift":
         compose.write_bytes(b"compose version: unrelated writer\n")
     if case == "tampered backup":
@@ -71,6 +76,12 @@ def exercise(directory, case):
             return b"" if case == "missing backend" and not attempted else old_container.encode()
         raise AssertionError(f"Unexpected Docker argument set: {args}")
 
+    def effective_model(_directory):
+        assert _directory == directory
+        if case == "effective drift" or (case == "restored model drift" and env.read_bytes() == old_env):
+            return {"fixture": "unrelated effective drift"}
+        return before.model if env.read_bytes() == old_env else applied.model
+
     def redo(_directory):
         assert _directory == directory
         assert env.read_bytes() == old_env and compose.read_bytes() == old_compose
@@ -81,21 +92,24 @@ def exercise(directory, case):
     expected_refusal = {
         "two files": "requires exactly one changed file",
         "live drift": "changed after rendering",
-        "tampered backup": "differs from the pre-render file",
-        "indirect backup": "could not be opened safely",
+        "tampered backup": "verified renderer backup changed",
+        "indirect backup": "could no longer be opened safely",
+        "effective drift": "effective Demo Compose model changed",
+        "restored model drift": "previous file was restored. Exact backend recovery could not be verified",
         "moving tag": "image or frontend changed after failure",
         "foreign backend": "could not be tied to the original image",
         "redo failed": "previous file was restored. Exact backend recovery could not be verified",
     }
 
     def restore():
-        command.restore_failed_branding(directory, before, applied, suffix, pinned, frontend, check_leases)
+        command.restore_failed_branding(directory.parent, directory, before, applied, suffix, backups, pinned, frontend, check_leases)
 
     with (patch.object(command, "configured_backend_image", return_value=other_image if case == "moving tag" else pinned),
           patch.object(command, "backend_image", return_value=other_image if case == "foreign backend" else pinned),
           patch.object(command, "running_container", return_value=frontend), patch.object(command, "docker", docker),
           patch.object(command, "backend_identity", return_value=(second_id, pinned)),
-          patch.object(command, "recreate_backend", redo), contextlib.redirect_stdout(io.StringIO())):
+          patch.object(command, "recreate_backend", redo), patch.object(scope, "require_staging_scope"),
+          patch.object(scope, "resolved_compose", effective_model), contextlib.redirect_stdout(io.StringIO())):
         if case in expected_refusal:
             refuse(restore, expected_refusal[case])
         else:
@@ -106,6 +120,8 @@ def exercise(directory, case):
     if case in ("success", "redo failed", "missing backend"):
         assert env.read_bytes() == old_env and compose.read_bytes() == old_compose
         assert attempted == ["backend redo"]
+    elif case == "restored model drift":
+        assert env.read_bytes() == old_env and not attempted
     else:
         assert env.read_bytes() == new_env and not attempted
         if case == "live drift":
@@ -117,6 +133,7 @@ def exercise(directory, case):
 
 with tempfile.TemporaryDirectory() as name:
     for number, case in enumerate(("success", "missing backend", "two files", "live drift", "tampered backup",
-                                   "indirect backup", "moving tag", "foreign backend", "redo failed")):
+                                   "indirect backup", "moving tag", "foreign backend", "effective drift",
+                                   "restored model drift", "redo failed")):
         exercise(Path(name) / str(number), case)
 PY

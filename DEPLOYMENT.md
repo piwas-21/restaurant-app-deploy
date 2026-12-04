@@ -824,11 +824,16 @@ renders the exact runtime mappings from the template. It verifies all unrelated
 Compose values and exits before normal provisioning. Omit `--runtime-url` for
 production tenants to use the default branding API prefix.
 
-For staging Demo, run the combined operator command. It takes the host deploy lock
-followed by the Demo writer lock before rendering. It verifies the configured
-backend image matches the running image, then recreates only `backend-demo` from
-the local image and waits for readiness. Readback verifies the recreated backend
-has the original image and the frontend has the original container ID.
+For staging Demo, run the combined operator command as the tenant owner with its
+file group. Supply the explicit HTTPS branding URL for the box's configured
+`SOFRA_STAGING_DOMAIN`. This command refuses alternate Compose files, selection
+overrides and ingress overlays. It takes the host deploy lock followed by the Demo
+writer lock before rendering. It compares the effective Compose model before and
+after rendering and accepts changes only to the backend runtime branding keys.
+Every changed file must retain its metadata and have an exact renderer backup
+before the backend can be recreated. The command keeps the pinned local image and
+waits for readiness. Readback verifies the expected Compose model, the original
+backend image and the original frontend container ID.
 
 ```bash
 cd /opt/rumi/deploy
@@ -839,10 +844,12 @@ python3 tenants/apply_demo_runtime_branding.py \
 The renderer keeps the Compose and env backups when it changes those files.
 If Compose returns a confirmed recreation or health error after exactly one file
 changed, the command can restore that file atomically and attempt one backend
-restart using the original image. It checks the original backup bytes and
-permissions, both currently installed files, the backend image and the frontend
-ID. The apply command still reports failure after confirming recovery. If the
-recovery restart fails, the restored file stays in place for inspection.
+restart using the original image. It verifies the captured backup identity, both
+currently installed files, the Compose selection, the effective model and the
+frontend ID before recovery. It also checks the previous effective model after
+restoring the file and before retrying. The apply command still reports failure
+after confirming recovery. If the recovery restart fails, the restored file stays
+in place for inspection.
 
 For a renderer failure, an uncertain Compose timeout, two changed files, or a
 refused recovery, enter a separate operator recovery window before retrying.
