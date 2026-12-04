@@ -1310,11 +1310,10 @@ recreating Caddy, then verify effective routing before resuming releases.
 ### Refresh only the managed Demo Caddy route
 
 On staging, use an exclusive maintenance window for the Demo HSTS adoption.
-Pause static sync, tenant provisioning, image refresh and Caddy changes for the
-window. Automatic static sync
-uses a separate path from the deploy and Caddy locks, so the operator must
-coordinate it before planning or applying the change (#322). The installed
-release must include this command and the reviewed tenant template and registry.
+Pause tenant provisioning, image refresh, Caddy changes and any manual sync
+outside the shared locks for the window. Wait for in-flight automatic syncs
+before generating the plan. The installed release must include this command
+and the reviewed tenant template and registry.
 
 ```bash
 cd /opt/rumi/deploy
@@ -1882,10 +1881,16 @@ app revisions and follow the database compatibility and tenant guidance in
 
 Open a PR to `develop`, then release to `main`. Infra changes trigger the
 production and staging sync workflows. They copy files without restarting
-services. It preserves generated
-`caddy-tenants/<slug>.caddy` files and excludes box-local settings. The
-production workflow reports leftover files with an rsync dry run. Review each
-reported file before removing it.
+services, retain generated `caddy-tenants/<slug>.caddy` files and exclude
+box-local settings. Their leftover-file reports use read-only rsync dry runs.
+Review each reported file before removing it.
+
+The full syncs and staging registry-only sync take `/tmp/rumi-deploy.lock`
+first and the `caddy-tenants` lifecycle lock second, for the entire remote
+transfer. They refuse a pending Caddy activation. The Actions wrapper uses the
+box's existing `caddy-lifecycle.sh` and `caddy-tenants` directory. First-time
+setup still seeds those files through the [box setup](#box-setup)
+before regular syncs begin.
 
 - A `docker-compose.prod.yml` change takes effect on the next `./deploy.sh`.
 - A `Caddyfile` change needs the **caddy container recreated**, not just reloaded:

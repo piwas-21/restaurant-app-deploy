@@ -65,7 +65,7 @@ jobs:
         # outright; the drift that a missing --delete leaves behind is REPORTED by the next
         # step instead of being repaired destructively.
         run: |
-          rsync -az --human-readable --itemize-changes \
+          ./.github/scripts/locked-deploy-rsync.sh -az --human-readable --itemize-changes \
             --exclude='.git/' \
             --exclude='.github/' \
             --exclude='.ssh/' \

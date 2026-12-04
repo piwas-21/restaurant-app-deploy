@@ -69,6 +69,6 @@ jobs:
           STAGING_USER: ${{ secrets.STAGING_USER }}
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
         run: |
-          rsync -az --human-readable --itemize-changes \
+          ./.github/scripts/locked-deploy-rsync.sh -az --human-readable --itemize-changes \
             -e "ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes -o ConnectTimeout=15" \
             ./tenants/registry.yml "${STAGING_USER}@${STAGING_HOST}:/opt/rumi/deploy/tenants/registry.yml"
