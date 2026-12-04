@@ -42,6 +42,12 @@ case "$SWEEP_MODE:$endpoint" in
   faulty:retention)
     emit '{"enabled":false,"message":"do-not-log"}' 200
     ;;
+  missing-recipient:go-live)
+    emit '{"considered":1,"announced":0,"skipped":{"noRecipient":1},"body":"do-not-log"}' 200
+    ;;
+  missing-recipient:trial-warnings)
+    emit '{"considered":1,"founderNotices":0,"payerWarnings":0,"skipped":{"noRecipient":1},"body":"do-not-log"}' 200
+    ;;
   blocked:backup-alerts)
     emit '{"level":"unknown","concerns":0,"quietBoxes":1,"watched":0,"decision":"refused","emailed":false,"skipped":"registryUnavailable"}' 200
     ;;
@@ -103,6 +109,12 @@ grep -q 'FAIL backup-alerts 200 alert-send-failed$' stdout
 grep -q 'SKIP retention 200 disabled$' stdout
 ! grep -q 'OK.*\(backup-alerts\|retention\)' stdout
 [[ $(cat "$CALL_LOG") == $'trial-warnings\ngo-live\nbackup-alerts\nretention' ]]
+
+SWEEP_MODE=missing-recipient run 1
+grep -q 'FAIL trial-warnings 200 mail-failures$' stdout
+grep -q 'FAIL go-live 200 mail-failures$' stdout
+grep -q 'OK   backup-alerts 200$' stdout
+grep -q 'OK   retention 200$' stdout
 
 SWEEP_MODE=blocked run 1 backup-alerts
 grep -q 'FAIL backup-alerts 200 registry-unavailable$' stdout

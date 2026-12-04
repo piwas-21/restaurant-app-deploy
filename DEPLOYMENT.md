@@ -1770,7 +1770,7 @@ runner. Use a disposable Linux guest with a repository-scoped runner registratio
 Keep its storage and Docker daemon inside the guest, away from tenant hosts,
 host workspaces, and deployment credentials.
 
-Prepare the runner with Git, Bash, GNU core utilities, util-linux, ShellCheck,
+Prepare the runner with Git, Bash, GNU core utilities, util-linux, ShellCheck, jq,
 Python 3 with PyYAML and venv, curl, tar, gzip, OpenSSL, and Docker Engine with
 Compose v2.
 Confirm the runner user can access Docker and create both a no-network container

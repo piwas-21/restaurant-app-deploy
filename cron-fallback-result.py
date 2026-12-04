@@ -10,8 +10,8 @@ MAIL_COUNTS = {
     "go-live": ("considered", "announced"),
 }
 MAIL_FAILURES = {
-    "trial-warnings": ("error", "sendFailed", "noFounderInbox"),
-    "go-live": ("sendFailed",),
+    "trial-warnings": ("error", "sendFailed", "noFounderInbox", "noRecipient"),
+    "go-live": ("sendFailed", "noRecipient"),
 }
 BACKUP_REFUSALS = {
     "registryUnavailable": "registry-unavailable",
