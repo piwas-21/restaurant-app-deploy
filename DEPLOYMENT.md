@@ -1728,7 +1728,19 @@ images must match the plan at apply time.
 The mode takes the existing `/tmp/rumi-deploy.lock` nonblocking. It verifies the
 trusted sticky parent and the ownership and identity of the regular, single-link
 lock file, opens the file read-only without following links and rechecks the
-same inode before publishing.
+same inode before publishing. For Demo, it then takes the Demo writer lock on
+the Deploy checkout's `tenants/` directory and rechecks that directory at
+publication. Pide & Grill Preview uses the host deploy lock alone.
+
+Ordinary Demo provision, runtime branding, teardown and registry image refresh
+take the same writer lock. They refuse a competing writer before changing the
+Demo runtime. Retry after the other writer finishes. Refresh still processes
+other matched tenants when Demo is busy. The compatible order is the existing
+host deploy lock when the caller uses it, then the Demo writer lock, then the
+Caddy lifecycle lock when needed. Demo Compose-only takes both locks internally.
+The staging Frontend workflow directly runs Compose under the host deploy lock.
+Direct Compose and Python render calls outside these entry points remain outside
+the Demo writer lease.
 
 ```bash
 cd /opt/rumi/deploy

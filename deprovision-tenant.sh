@@ -89,6 +89,12 @@ elif [[ "$REG_DB" == rumi_ci_smoke_* || "$REG_DB_ROLE" == rumi_ci_smoke_* ]]; th
   exit 1
 fi
 
+if [[ "$SLUG" == demo ]]; then
+  # shellcheck source=demo-writer-lock.sh
+  source ./demo-writer-lock.sh
+  acquire_demo_writer_lock
+fi
+
 echo "==> Remove Caddy site block (stops public traffic)"
 # shellcheck source=caddy-lifecycle.sh
 source ./caddy-lifecycle.sh

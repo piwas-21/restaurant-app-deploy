@@ -2,7 +2,7 @@
 """Render managed tenant Compose and allow guarded logging refreshes on staging."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 import fcntl
 import hashlib
@@ -274,15 +274,39 @@ def hold_deploy_lock(path, tenant_uid):
         os.close(parent)
 
 
+@contextmanager
+def hold_demo_writer(deploy_dir):
+    path = deploy_dir / "tenants"
+    writer = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise PlanRefused("Could not acquire the Demo writer lock; retry after the current writer finishes.") from error
+
+        def require_current():
+            if lock_identity(os.stat(path, follow_symlinks=False)) != lock_identity(os.fstat(writer)):
+                raise PlanRefused("The Demo writer lock directory changed.")
+
+        require_current()
+        yield require_current
+    finally:
+        os.close(writer)
+
+
 def regenerate(deploy_dir, directory, lock_path, rollback, digest):
-    tenant_name = COMPOSE_ONLY_TENANTS.get(directory.name)
+    slug = directory.name
+    tenant_name = COMPOSE_ONLY_TENANTS.get(slug)
     if tenant_name is None:
         raise PlanRefused("The Compose-only tenant is not allowlisted.")
-    with hold_deploy_lock(lock_path, directory.stat().st_uid) as require_current:
+    with (hold_deploy_lock(lock_path, directory.stat().st_uid) as require_current,
+          (hold_demo_writer(deploy_dir) if slug == "demo" else nullcontext()) as require_demo_writer):
         snapshot = sample(deploy_dir, directory, rollback)
         if snapshot != sample(deploy_dir, directory, rollback):
             raise PlanRefused("The tenant changed during the Compose-only plan.")
         require_current()
+        if require_demo_writer is not None:
+            require_demo_writer()
         expected, installed, identity, candidate, expected_model = snapshot
         if digest is None:
             print(f"{tenant_name} Compose {'rollback' if rollback else 'apply'} plan digest {expected}")

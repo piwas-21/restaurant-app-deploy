@@ -234,6 +234,30 @@ finally:
 with lock.open("rb") as held:
     fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
     refuses(lambda: run(digest=digest), "temporarily unavailable")
+# Hold the same directory inode as the Demo shell entry points.
+writer_fd = os.open(deploy / "tenants", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    fcntl.flock(writer_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if slug == "demo":
+        with patch.object(mode, "sample", side_effect=AssertionError("sampled under contention")):
+            refuses(lambda: run(digest=digest), "acquire the Demo writer lock")
+    else:
+        with patch.object(mode, "hold_demo_writer", side_effect=AssertionError("Pide took the Demo writer lease")):
+            assert run() == digest
+finally:
+    os.close(writer_fd)
+
+
+def require_writer_order(deploy_dir):
+    with lock.open("rb") as observer:
+        refuses(lambda: fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB), "temporarily unavailable")
+    return real_hold_demo_writer(deploy_dir)
+
+
+if slug == "demo":
+    real_hold_demo_writer = mode.hold_demo_writer
+    with patch.object(mode, "hold_demo_writer", require_writer_order):
+        assert run() == digest
 refuses(lambda: run(digest="0" * 64), "plan changed")
 assert base.read_bytes() == original and not backup.exists()
 
