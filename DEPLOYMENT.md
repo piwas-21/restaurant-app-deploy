@@ -1322,9 +1322,11 @@ cd /opt/rumi/deploy
 ./refresh-demo-caddy-route.sh --apply <digest-from-plan>
 ```
 
-The read-only plan accepts the exact HSTS-only difference between the existing
-Demo fragment and the canonical render. The digest binds the action, candidate,
-both bases, Caddy identity and existing imports. Plan generation does not validate
+The read-only plan accepts only the existing Demo fragment that matches the
+canonical render with the HSTS line removed. An older fragment may also omit
+its generated preview marker comment. The digest binds the action, candidate,
+both bases, Caddy identity, active and cold portal authentication inputs, and
+existing imports. Plan generation does not validate
 Caddy configuration. Apply rechecks the digest,
 validates the complete shadow import set with both the mounted and cold-start
 bases, and reloads the running Caddy. It retains the exact previous fragment

@@ -19,7 +19,18 @@ tenants:
 YAML
 printf '# mounted-base\nimport /etc/caddy/tenants/*.caddy\n' > mounted.Caddyfile
 printf '# cold-base\nimport /etc/caddy/tenants/*.caddy\n' > Caddyfile.staging
-printf 'sibling.example.invalid\n' > caddy-tenants/sibling.caddy
+cat > caddy-tenants/sibling.caddy <<'CADDY'
+(sibling_redirect) {
+  redir https://sibling.example.invalid{uri} 308
+}
+a.example.invalid {
+  import sibling_redirect
+}
+b.example.invalid {
+  import sibling_redirect
+}
+CADDY
+cp caddy-tenants/sibling.caddy expected-sibling
 
 cat > bin/docker <<'PY'
 #!/usr/bin/env python3
@@ -32,12 +43,20 @@ container_id = "a" * 64
 image_id = "sha256:" + "b" * 64
 image = "caddy:2-alpine"
 setting = "fixture-box-only-value"
+portal_key = "DEV_PORTAL_AUTH_HASH"
+mounted_portal_hash = "$2a$12$" + "A" * 53
+cold_portal_hash = "$2a$12$" + "B" * 53 if Path("cold-auth-drift").exists() else mounted_portal_hash
 paths = {"/etc/caddy/Caddyfile": "Caddyfile.staging", "/etc/caddy/tenants": "caddy-tenants"}
 mounts = {key: str(Path(value).resolve()) for key, value in paths.items()}
 compose = ["compose", "-f", "docker-compose.prod.yml"]
 exec_prefix = compose + ["exec", "-T", "caddy"]
 if command == compose + ["config", "--format", "json", "caddy"]:
-    environment = {"CONFIG": setting, "CADDY_ADMIN": "localhost:2019", "STAGING_APP_ALIAS": "alias.example.invalid"}
+    environment = {"CONFIG": setting, "CADDY_ADMIN": "localhost:2019", "STAGING_APP_ALIAS": "alias.example.invalid",
+                   portal_key: cold_portal_hash.replace("$", "$$")}
+    if Path("raw-auth-model").exists():
+        environment[portal_key] = cold_portal_hash
+    if Path("model-auth-drift").exists():
+        environment[portal_key] = "$$2a$12$$" + "A" * 53
     print(json.dumps({"services": {"caddy": {"image": image, "environment": environment, "volumes": [
         {"type": "bind", "target": target, "source": source} for target, source in mounts.items()
     ]}}}))
@@ -50,7 +69,7 @@ elif command == ["inspect", container_id]:
         args.append("--resume")
     print(json.dumps([{"Id": container_id, "Image": image_id, "State": {"Running": True},
                        "Path": "caddy", "Args": args,
-                       "Config": {"Image": image, "Env": [f"CONFIG={runtime_setting}"]}, "Mounts": [
+                       "Config": {"Image": image, "Env": [f"CONFIG={runtime_setting}", f"{portal_key}={mounted_portal_hash}"]}, "Mounts": [
                            {"Type": "bind", "Destination": target, "Source": source}
                            for target, source in mounts.items()
                        ]}]))
@@ -66,6 +85,7 @@ elif command[:len(exec_prefix) + 1] == exec_prefix + ["sh"]:
         log.write("mounted\n")
 elif command == exec_prefix + ["env", "CADDY_ADMIN=localhost:2019", "STAGING_APP_ALIAS=alias.example.invalid",
                                "caddy", "validate", "--config", "-", "--adapter", "caddyfile"]:
+    assert all(mounted_portal_hash not in arg and portal_key not in arg for arg in command)
     base, selector = sys.stdin.read().splitlines()
     assert base == "# cold-base", "rejected cold base"
     path = Path(selector.replace("import /etc/caddy/tenants/", "caddy-tenants/").removesuffix("/*.caddy"))
@@ -102,7 +122,8 @@ if [[ $(uname) == Darwin ]]; then
   }
 fi
 render_tenant_caddy_route expected demo demo.example.invalid active backend-demo
-sed '/Strict-Transport-Security/d' expected > original
+sed '/Strict-Transport-Security/d' expected > with-marker
+sed '/# __PREVIEW_GUARD__$/d' with-marker > original
 cp original "$route"
 cp original active.caddy
 chmod 664 "$route"
@@ -123,12 +144,24 @@ refuse() {
     echo 'Expected route maintenance to fail' >&2
     return 1
   fi
-  ! grep -Fq 'fixture-box-only-value' refusal
+  ! grep -Eq 'fixture-box-only-value|[$]2a[$]' refusal
 }
 
 # Scope and unrelated-route drift both fail before a validation or write.
 digest=$(plan apply)
 [[ ! -s calls && ! -e "$backup" ]]
+cp with-marker "$route"
+[[ $(plan apply) != "$digest" ]]
+cp original "$route"
+touch raw-auth-model
+[[ $(plan apply) == "$digest" ]]
+rm raw-auth-model
+touch cold-auth-drift
+refuse apply apply "$digest"
+rm cold-auth-drift
+touch model-auth-drift
+refuse plan apply
+rm model-auth-drift
 printf 'extra.example.invalid\n' >> "$route"
 refuse plan apply
 cp original "$route"
@@ -144,6 +177,9 @@ refuse plan apply
 rm -r caddy-tenants/.demo.stopped
 printf 'unrelated.example.invalid\n' >> caddy-tenants/sibling.caddy
 refuse apply apply "$digest"
+printf 'import ./outside.caddy\n' >> caddy-tenants/sibling.caddy
+refuse plan apply
+cp expected-sibling caddy-tenants/sibling.caddy
 [[ ! -s calls && ! -e "$backup" ]]
 cp Caddyfile.staging good-base
 printf 'import /etc/caddy/outside.caddy\n' >> Caddyfile.staging
@@ -164,6 +200,8 @@ touch change-sibling
 digest=$(plan apply)
 refuse apply apply "$digest"
 rm change-sibling
+cmp caddy-tenants/sibling.caddy <(printf 'changed.example.invalid\n')
+cp expected-sibling caddy-tenants/sibling.caddy
 [[ $(cat calls) == $'mounted\ncold' && ! -e "$backup" ]]
 cmp "$route" original
 
@@ -184,7 +222,7 @@ cmp "$route" expected
 cmp active.caddy expected
 cmp "$backup" original
 [[ $(stat -c '%a:%u:%g' "$route") == "$(stat -c '%a:%u:%g' "$backup")" ]]
-[[ $(cat caddy-tenants/sibling.caddy) == changed.example.invalid ]]
+cmp caddy-tenants/sibling.caddy expected-sibling
 refuse apply apply "$digest"
 
 : > calls

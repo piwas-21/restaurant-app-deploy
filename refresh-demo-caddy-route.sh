@@ -41,50 +41,85 @@ print(domain)
 PY
 }
 
-# Check the Compose cold-start environment and actual running container without
-# emitting either. The two public settings added since the mounted release
-# are passed explicitly when validating the cold base with the running binary.
+# Inspect both effective inputs without returning protected values to Bash.
 read_caddy_runtime() {
-  local expected id running image
-  expected=$(docker compose -f docker-compose.prod.yml config --format json caddy) || return 1
-  id=$(docker compose -f docker-compose.prod.yml ps --status running -q caddy) || return 1
-  [[ "$id" =~ ^[a-f0-9]{64}$ ]] || return 1
-  running=$(docker inspect "$id") || return 1
-  image=$(docker image inspect --format '{{.Id}}' caddy:2-alpine) || return 1
-  printf '%s\0%s' "$expected" "$running" | python3 -c '
+  python3 - <<'PY_RUNTIME'
+import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 
-expected, running = map(json.loads, sys.stdin.read().split("\0"))
-service = expected["services"]["caddy"]
-(container,) = running
-expected_env = service["environment"]
-running_env = dict(entry.split("=", 1) for entry in container["Config"]["Env"])
-explicit_cold_settings = {"CADDY_ADMIN", "STAGING_APP_ALIAS"}
-if any(running_env.get(key) != value for key, value in expected_env.items() if key not in explicit_cold_settings):
-    raise SystemExit(1)
-alias = expected_env.get("STAGING_APP_ALIAS", "")
-if alias and not re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)+", alias):
-    raise SystemExit(1)
-if expected_env.get("CADDY_ADMIN") != "localhost:2019" or running_env.get("CADDY_ADMIN") not in (None, "localhost:2019"):
-    raise SystemExit(1)
-if not container["State"]["Running"] or container["Image"] != sys.argv[1]:
-    raise SystemExit(1)
-if service["image"] != "caddy:2-alpine" or container["Config"]["Image"] != service["image"]:
-    raise SystemExit(1)
-if service.get("entrypoint") is not None or service.get("command") is not None:
-    raise SystemExit(1)
-if Path(container["Path"]).name != "caddy" or container["Args"] != ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]:
-    raise SystemExit(1)
-expected_mounts = {m["target"]: m["source"] for m in service["volumes"] if m["type"] == "bind"}
-running_mounts = {m["Destination"]: m["Source"] for m in container["Mounts"] if m["Type"] == "bind"}
-for host, target in (("Caddyfile.staging", "/etc/caddy/Caddyfile"), ("caddy-tenants", "/etc/caddy/tenants")):
-    if expected_mounts[target] != str(Path.cwd() / host) or running_mounts[target] != expected_mounts[target]:
-        raise SystemExit(1)
-print(container["Id"] + "\t" + alias)
-' "$image"
+
+COMPOSE = ["docker", "compose", "-f", "docker-compose.prod.yml"]
+PORTAL_HASH = "DEV_PORTAL_AUTH_HASH"
+COLD_SETTINGS = ("CADDY_ADMIN", "STAGING_APP_ALIAS", PORTAL_HASH)
+BCRYPT = re.compile(r"\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}")
+HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+")
+
+
+def docker_output(command):
+    return subprocess.run(command, capture_output=True, check=True, text=True).stdout
+
+
+def read_runtime():
+    service = json.loads(docker_output([*COMPOSE, "config", "--format", "json", "caddy"]))["services"]["caddy"]
+    container_id = docker_output([*COMPOSE, "ps", "--status", "running", "-q", "caddy"]).strip()
+    if not re.fullmatch(r"[a-f0-9]{64}", container_id):
+        raise ValueError
+    (container,) = json.loads(docker_output(["docker", "inspect", container_id]))
+    image = docker_output(["docker", "image", "inspect", "--format", "{{.Id}}", service["image"]]).strip()
+    if not container["State"]["Running"] or container["Id"] != container_id or container["Image"] != image:
+        raise ValueError
+    if service["image"] != "caddy:2-alpine" or container["Config"]["Image"] != service["image"]:
+        raise ValueError
+    if service.get("entrypoint") is not None or service.get("command") is not None:
+        raise ValueError
+    if Path(container["Path"]).name != "caddy" or container["Args"] != [
+        "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"
+    ]:
+        raise ValueError
+    verify_mounts(service, container)
+    expected_env = service["environment"]
+    running_env = dict(entry.split("=", 1) for entry in container["Config"]["Env"])
+    alias = verify_environment(expected_env, running_env)
+    identity = [container_id, running_env[PORTAL_HASH], alias]
+    fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return fingerprint + "\t" + alias
+
+
+def verify_mounts(service, container):
+    expected = {mount["target"]: mount["source"] for mount in service["volumes"] if mount["type"] == "bind"}
+    running = {mount["Destination"]: mount["Source"] for mount in container["Mounts"] if mount["Type"] == "bind"}
+    for host, guest in (("Caddyfile.staging", "/etc/caddy/Caddyfile"), ("caddy-tenants", "/etc/caddy/tenants")):
+        if expected[guest] != str(Path.cwd() / host) or running[guest] != expected[guest]:
+            raise ValueError
+
+
+def verify_environment(expected, running):
+    if any(running.get(key) != value for key, value in expected.items() if key not in COLD_SETTINGS):
+        raise ValueError
+    if expected.get("CADDY_ADMIN") != "localhost:2019" or running.get("CADDY_ADMIN") not in (None, "localhost:2019"):
+        raise ValueError
+    alias = expected.get("STAGING_APP_ALIAS", "")
+    if alias and not HOST.fullmatch(alias):
+        raise ValueError
+    mounted_hash = running[PORTAL_HASH]
+    if not BCRYPT.fullmatch(mounted_hash):
+        raise ValueError
+    # Compose JSON can escape literal dollars for re-ingesting the model.
+    # The portal hash must have the same effective value for both bases.
+    if expected[PORTAL_HASH] not in (mounted_hash, mounted_hash.replace("$", "$$")):
+        raise ValueError
+    return alias
+
+
+try:
+    print(read_runtime())
+except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+    sys.exit(1)
+PY_RUNTIME
 }
 
 canonical_demo_route() {
@@ -93,8 +128,20 @@ canonical_demo_route() {
 }
 
 without_demo_hsts() {
+  local strip_marker=$1
   local policy='^[[:space:]]*header [?]Strict-Transport-Security "max-age=[0-9]+; includeSubDomains; preload"$'
-  awk -v policy="$policy" '$0 ~ policy { count++; next } { print } END { if (count != 1) exit 1 }'
+  awk -v policy="$policy" -v strip_marker="$strip_marker" '
+    $0 ~ policy { hsts++; next }
+    strip_marker == "true" && $0 == "\t# __PREVIEW_GUARD__" { marker++; next }
+    { print }
+    END { if (hsts != 1 || (strip_marker == "true" && marker != 1)) exit 1 }
+  '
+}
+
+is_demo_hsts_predecessor() {
+  local previous=$1
+  canonical_demo_route /dev/stdout | without_demo_hsts false | cmp -s "$previous" - && return 0
+  canonical_demo_route /dev/stdout | without_demo_hsts true | cmp -s "$previous" -
 }
 
 require_only_managed_caddy_import() {
@@ -107,20 +154,41 @@ require_only_managed_caddy_import() {
   '
 }
 
+# Allow a bare reference to a snippet that this same file has already defined.
+# External files, cross-file references and imports within snippets fail closed.
+require_local_caddy_snippets() {
+  awk '
+    /^\([a-zA-Z0-9_][a-zA-Z0-9_-]*\)[[:space:]]+\{[[:space:]]*$/ {
+      if (defining) unexpected = 1
+      defining = substr($1, 2, length($1) - 2)
+      next
+    }
+    /^}[[:space:]]*$/ && defining {
+      if (defining in snippets) unexpected = 1
+      snippets[defining] = 1
+      defining = ""
+      next
+    }
+    $1 == "import" || $1 == "\"import\"" {
+      if (defining || $1 != "import" || NF != 2 || !($2 in snippets)) unexpected = 1
+    }
+    END { if (unexpected || defining) exit 1 }
+  ' "$1"
+}
+
 # Fingerprint all live imports, both bases, canonical inputs and the verified
 # running Caddy identity. Ignore Caddy's private shadow directories.
 read_route_snapshot() {
-  local fragment runtime
-  runtime=$(read_caddy_runtime 2>/dev/null) || return 1
+  local runtime_fingerprint=$1 fragment
   caddy_exec cat /etc/caddy/Caddyfile 2>/dev/null | require_only_managed_caddy_import || return 1
   require_only_managed_caddy_import < "$cold_base" || return 1
   {
-    printf '%s\n' "$runtime"
+    printf '%s\n' "$runtime_fingerprint"
     caddy_exec cat /etc/caddy/Caddyfile 2>/dev/null | sha256sum || return 1
     sha256sum "$cold_base" "$registry" "$site_template" || return 1
     for fragment in caddy-tenants/*.caddy; do
       [[ -f "$fragment" && ! -L "$fragment" ]] || return 1
-      awk '$1 == "import" || $1 == "\"import\"" { nested = 1 } END { exit nested }' "$fragment" || return 1
+      require_local_caddy_snippets "$fragment" || return 1
       stat -c '%a:%u:%g' "$fragment" && sha256sum "$fragment" || return 1
     done
   } | sha256sum
@@ -154,9 +222,9 @@ verify_demo_delta() {
   if [[ "$operation" == rollback ]]; then
     require_demo_route_backup || return 1
     canonical_demo_route /dev/stdout | cmp -s "$route" - || return 1
-    canonical_demo_route /dev/stdout | without_demo_hsts | cmp -s "$backup" -
+    is_demo_hsts_predecessor "$backup"
   else
-    canonical_demo_route /dev/stdout | without_demo_hsts | cmp -s "$route" -
+    is_demo_hsts_predecessor "$route"
   fi
 }
 
@@ -184,9 +252,10 @@ verify_demo_shadow() {
 }
 
 check_demo_cold_base() {
-  local pending=$1 current_snapshot runtime cold_alias current_domain
-  runtime=$(read_caddy_runtime 2>/dev/null) || return 1
-  cold_alias=${runtime#*$'\t'}
+  local pending=$1 current_snapshot current_runtime current_domain cold_alias
+  current_runtime=$(read_caddy_runtime) || return 1
+  [[ "$current_runtime" == "$runtime_fingerprint" ]] || return 1
+  cold_alias=${current_runtime#*$'\t'}
   local shadow_import="/etc/caddy/tenants/${pending##*/}/routes/*.caddy"
   awk -v candidate_import="$shadow_import" '
     /^[[:space:]]*import[[:space:]]+\/etc\/caddy\/tenants\/\*\.caddy[[:space:]]*$/ {
@@ -196,7 +265,8 @@ check_demo_cold_base() {
     END { if (matched != 1) exit 1 }
   ' "$cold_base" | caddy_exec env CADDY_ADMIN=localhost:2019 "STAGING_APP_ALIAS=$cold_alias" \
     caddy validate --config - --adapter caddyfile || return 1
-  current_snapshot=$(read_route_snapshot) || return 1
+  current_runtime=$(read_caddy_runtime) || return 1
+  current_snapshot=$(read_route_snapshot "$current_runtime") || return 1
   current_domain=$(read_demo_domain 2>/dev/null) || return 1
   [[ "$current_snapshot" == "$snapshot" && "$current_domain" == "$demo_domain" ]] &&
     ! compose_file_is_set "$tenant_dir/.env" || return 1
@@ -211,13 +281,16 @@ check_demo_cold_base() {
 }
 
 refresh_demo_route_locked() {
-  local operation=$1 execute=$2 expected=${3:-} demo_domain demo_upstream snapshot candidate_digest plan_digest
+  local operation=$1 execute=$2 expected=${3:-} demo_domain demo_upstream
+  local runtime_fingerprint snapshot candidate_digest plan_digest
   require_clear_caddy_activation || return 1
   [[ -f "$route" && ! -L "$route" && -f "$cold_base" && ! -L "$cold_base" ]] || stop 'expected regular Demo route and staging Caddy base' || return 1
   demo_domain=$(read_demo_domain 2>/dev/null) || stop 'Demo registry entry is outside route maintenance scope' || return 1
   demo_upstream=$(demo_ingress_api_upstream demo "$tenant_dir" "$route" 2>/dev/null) || return 1
   [[ "$demo_upstream" == backend-demo ]] && ! compose_file_is_set "$tenant_dir/.env" || stop 'Demo ingress is outside route maintenance scope' || return 1
-  snapshot=$(read_route_snapshot) || stop 'could not verify both Caddy bases and current imports' || return 1
+  runtime_fingerprint=$(read_caddy_runtime) ||
+    stop 'could not verify the mounted and cold Caddy runtime settings' || return 1
+  snapshot=$(read_route_snapshot "$runtime_fingerprint") || stop 'could not verify both Caddy bases and current imports' || return 1
   verify_demo_delta || stop 'canonical Demo render is outside the HSTS-only scope' || return 1
   if [[ "$operation" == rollback ]]; then
     candidate_digest=$(stat -c '%a:%u:%g' "$backup" && sha256sum < "$backup") || return 1
