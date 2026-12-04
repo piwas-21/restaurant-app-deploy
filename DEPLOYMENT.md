@@ -173,9 +173,16 @@ box and that no tenant or control-plane site owns the name.
    both the control-plane staging and Demo hosts still serve their workloads.
 
    ```sh
-   ./verify-env.sh staging
-   ./verify-env.sh https://app-staging.sofrapiwas.com
+   ./verify-env.sh staging --dns-audit "$STAGING_IPV4" "$RESOLVER_ONE" "$RESOLVER_TWO"
+   ./verify-env.sh https://app-staging.sofrapiwas.com --dns-audit "$STAGING_IPV4" "$RESOLVER_ONE" "$RESOLVER_TWO"
    ```
+
+   Set `STAGING_IPV4` from the staging box inventory and use two independent recursive
+   resolver IPv4 addresses with `dig` installed. The audit reports the address used by
+   the local client, each resolver's A record, and HTTPS health at the expected box
+   address with the original hostname and normal TLS verification. A DNS failure still
+   fails the cutover check when the pinned HTTPS origin is healthy. Before enabling the
+   alias, the DNS diagnostics can be used even if its HTTPS certificate is pending.
 
 The overlap does not change the frontend build's primary origin. Before
 changing `STAGING_PUBLIC_URL` and rebuilding the staging image, save the prior
