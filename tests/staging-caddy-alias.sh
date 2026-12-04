@@ -4,9 +4,22 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+if [[ -z "${CADDY_BIN:-}" ]]; then
+  CADDY_BIN=$(command -v caddy || true)
+  if [[ -z "$CADDY_BIN" ]]; then
+    # CI runs on Linux, so the existing image's Caddy binary can run locally.
+    CADDY_BIN="$scratch/caddy"
+    docker run --rm --network none --entrypoint /bin/cat caddy:2-alpine /usr/bin/caddy > "$CADDY_BIN"
+    chmod 700 "$CADDY_BIN"
+  fi
+fi
+
 legacy=staging.fooderist.com
 alias_host=app-staging.sofrapiwas.com
-grep -Fq 'STAGING_APP_ALIAS: "${STAGING_APP_ALIAS:-}"' "$root/docker-compose.prod.yml"
+grep -Fq "STAGING_APP_ALIAS: \"\${STAGING_APP_ALIAS:-}\"" "$root/docker-compose.prod.yml"
 
 adapt() {
   local alias_address="$1"
@@ -15,19 +28,9 @@ adapt() {
   export SOFRA_DOMAIN=sofrapiwas.com
   export SOFRA_WWW_DOMAIN=www.sofrapiwas.com
   export SOFRA_STAGING_DOMAIN=staging.sofrapiwas.com
-  if [[ -n "${CADDY_BIN:-}" ]]; then
-    # The tenant route directory is mounted at an absolute path on the box.
-    # Preserve the committed empty-directory fixture when using a host binary.
-    sed "s@/etc/caddy/tenants/@$root/caddy-tenants/@" "$root/Caddyfile.staging" |
-      "$CADDY_BIN" adapt --adapter caddyfile --config -
-  else
-    docker run --rm --network none \
-      -e STAGING_DOMAIN -e STAGING_APP_ALIAS -e SOFRA_DOMAIN \
-      -e SOFRA_WWW_DOMAIN -e SOFRA_STAGING_DOMAIN \
-      -v "$root/Caddyfile.staging:/etc/caddy/Caddyfile:ro" \
-      -v "$root/caddy-tenants:/etc/caddy/tenants:ro" \
-      caddy:2-alpine caddy adapt --adapter caddyfile --config /etc/caddy/Caddyfile
-  fi
+  # Resolve the production import to the local, committed placeholder.
+  sed "s@/etc/caddy/tenants/@$root/caddy-tenants/@" "$root/Caddyfile.staging" |
+    "$CADDY_BIN" adapt --adapter caddyfile --config -
 }
 
 disabled="$(adapt "")"
@@ -77,3 +80,4 @@ jq -en --arg legacy "$legacy" --arg alias "$alias_host" \
   ' >/dev/null
 
 echo 'Classic staging shares the alias routes and defaults HSTS only when the response has no policy'
+python3 "$root/tests/caddy-hsts-fixture.py" "$root" "$CADDY_BIN" "$scratch"
