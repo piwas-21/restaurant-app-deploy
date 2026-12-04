@@ -116,8 +116,8 @@ source ./refresh-demo-caddy-route.sh
 tenant_dir="$fixture/tenant"
 if [[ $(uname) == Darwin ]]; then
   stat() {
-    local format='%Lp:%u:%g'
-    if [[ "$2" == %a:%u ]]; then format='%Lp:%u'; fi
+    local requested_format=$2 format='%Lp:%u:%g'
+    if [[ "$requested_format" == %a:%u ]]; then format='%Lp:%u'; fi
     command stat -f "$format" "${@: -1}"
   }
 fi

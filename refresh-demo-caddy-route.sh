@@ -19,6 +19,7 @@ backup="$rollback_dir/previous"
 registry=tenants/registry.yml
 site_template=tenants/templates/site.caddy.tpl
 tenant_dir=/opt/rumi/tenants/demo
+readonly route_stat_format='%a:%u:%g'
 
 stop() { printf 'ERROR: %s\n' "$1" >&2; return 1; }
 
@@ -157,6 +158,7 @@ require_only_managed_caddy_import() {
 # Allow a bare reference to a snippet that this same file has already defined.
 # External files, cross-file references and imports within snippets fail closed.
 require_local_caddy_snippets() {
+  local fragment=$1
   awk '
     /^\([a-zA-Z0-9_][a-zA-Z0-9_-]*\)[[:space:]]+\{[[:space:]]*$/ {
       if (defining) unexpected = 1
@@ -173,7 +175,7 @@ require_local_caddy_snippets() {
       if (defining || $1 != "import" || NF != 2 || !($2 in snippets)) unexpected = 1
     }
     END { if (unexpected || defining) exit 1 }
-  ' "$1"
+  ' "$fragment"
 }
 
 # Fingerprint all live imports, both bases, canonical inputs and the verified
@@ -189,7 +191,7 @@ read_route_snapshot() {
     for fragment in caddy-tenants/*.caddy; do
       [[ -f "$fragment" && ! -L "$fragment" ]] || return 1
       require_local_caddy_snippets "$fragment" || return 1
-      stat -c '%a:%u:%g' "$fragment" && sha256sum "$fragment" || return 1
+      stat -c "$route_stat_format" "$fragment" && sha256sum "$fragment" || return 1
     done
   } | sha256sum
 }
@@ -211,7 +213,7 @@ save_demo_route_backup() {
   require_demo_rollback_directory || return 1
   if [[ -e "$backup" || -L "$backup" ]]; then
     require_demo_route_backup && cmp -s "$previous" "$backup" &&
-      [[ $(stat -c '%a:%u:%g' "$previous") == "$(stat -c '%a:%u:%g' "$backup")" ]]
+      [[ $(stat -c "$route_stat_format" "$previous") == "$(stat -c "$route_stat_format" "$backup")" ]]
     return
   fi
   temporary=$(mktemp "$rollback_dir/.previous.XXXXXXXX") || return 1
@@ -273,7 +275,7 @@ check_demo_cold_base() {
   verify_demo_shadow "$pending" && verify_demo_delta || return 1
   if [[ "$operation" == rollback ]]; then
     cmp -s "$backup" "$pending/replacement" &&
-      [[ $(stat -c '%a:%u:%g' "$backup") == "$(stat -c '%a:%u:%g' "$pending/replacement")" ]] || return 1
+      [[ $(stat -c "$route_stat_format" "$backup") == "$(stat -c "$route_stat_format" "$pending/replacement")" ]] || return 1
   else
     canonical_demo_route /dev/stdout | cmp -s "$pending/replacement" - || return 1
     save_demo_route_backup "$pending/previous" || return 1
@@ -293,7 +295,7 @@ refresh_demo_route_locked() {
   snapshot=$(read_route_snapshot "$runtime_fingerprint") || stop 'could not verify both Caddy bases and current imports' || return 1
   verify_demo_delta || stop 'canonical Demo render is outside the HSTS-only scope' || return 1
   if [[ "$operation" == rollback ]]; then
-    candidate_digest=$(stat -c '%a:%u:%g' "$backup" && sha256sum < "$backup") || return 1
+    candidate_digest=$(stat -c "$route_stat_format" "$backup" && sha256sum < "$backup") || return 1
   else
     candidate_digest=$(canonical_demo_route /dev/stdout | sha256sum) || return 1
   fi
