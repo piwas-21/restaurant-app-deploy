@@ -35,6 +35,11 @@ SLUG="${1:?usage: $0 <slug>   (a tenant key in tenants/registry.yml)}"
 if [[ "${2:-}" == "--runtime-branding-only" ]]; then
   exec python3 ./tenants/render-runtime-branding.py "$SLUG" "${@:3}"
 fi
+# Existing Demo can regenerate the canonical Compose file without the other
+# provisioning stages. The renderer refuses every non-logging model change.
+if [[ "${2:-}" == "--compose-only" ]]; then
+  exec python3 ./tenants/render_tenant_compose.py regenerate "$SLUG" "${@:3}"
+fi
 if [[ "${2:-}" == "--smoke-lease" ]]; then
   [[ $# -eq 2 && "$SLUG" == smoke && "${SMOKE_REGISTRY_SHA:-}" =~ ^[a-f0-9]{64}$ ]] ||
     { echo "ERROR: missing smoke lease registry identity" >&2; exit 2; }
@@ -1000,8 +1005,7 @@ PY
 fi
 
 echo "==> Render docker-compose.yml"
-sed -e "s|__SLUG__|${SLUG}|g" \
-    tenants/templates/docker-compose.tenant.yml.tpl > "$TENANT_DIR/docker-compose.yml"
+python3 ./tenants/render_tenant_compose.py render "$SLUG" > "$TENANT_DIR/docker-compose.yml"
 
 echo "==> Database (role + db on the shared postgres, idempotent)"
 PGUSER="$(grep '^POSTGRES_USER=' .env | cut -d= -f2- || true)"

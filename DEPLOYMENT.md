@@ -1719,15 +1719,32 @@ Compose files receive the policy. Image refreshes use the already generated file
 Confirm effective logging options, served revision and health before proceeding
 to another tenant.
 
-On the staging box, use `python3 tenants/check-demo-log-rotation.py` from
-`/opt/rumi/deploy` to compare Demo's effective Compose and running containers
-with the managed template. It reports only per-service status. Exit 2 identifies
-a missing or different policy in the generated render or running container. The
-check requires matching Compose policies, container IDs and running log options
-in two samples. Re-run it if the project changes during the check. For a
-missing render policy, schedule the normal managed regeneration. If the render
-already matches, check the exact image and use the next approved recreation of
-that service. Preserve the existing observation interval before rotation.
+For existing staging Demo, the provisioner can regenerate the generated Compose
+file from the same template as normal provisioning. This mode takes the deploy
+lock and refuses changes outside the two logging sections in both the raw YAML
+and the resolved Compose model. The checked-in template, active services and
+local images must match the plan at apply time.
+
+```bash
+cd /opt/rumi/deploy
+./provision-tenant.sh demo --compose-only --plan
+./provision-tenant.sh demo --compose-only --apply <plan-digest>
+python3 tenants/check-demo-log-rotation.py
+```
+
+This mode preserves the tenant's env, credentials, application data and Caddy
+route. It updates only the generated Compose file and retains the exact previous
+file in `.compose-only-logging-backup`. Use `--plan-rollback` followed by
+`--rollback <plan-digest>` with the same provisioner mode to restore that file.
+
+The Demo check compares the effective Compose model and running containers
+with the managed template and prints only per-service status. Exit 2 means the
+rendered policy or running limits are missing or different. Re-run the check
+if the project changes during readback. After regeneration, use the next
+independently approved [digest-verified app refresh](#tenants-on-moving-tags-refresh-tenant-imagessh)
+for each service. Confirm its served revision, health and live logging caps.
+Keep the backend restart in the normal release window for its startup migration
+and seed checks. Preserve the previous observation interval before recreation.
 
 For checkout retirement observations, record the container start and the retained
 observation interval with the classified event counts. Close each interval before
