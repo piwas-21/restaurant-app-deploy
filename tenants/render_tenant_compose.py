@@ -160,14 +160,34 @@ def sample(deploy_dir, directory, rollback):
     return digest, installed, identity, previous if rollback else canonical, old_model if rollback else new_model
 
 
-def stage_file(path, content, identity):
-    mode, uid, gid = identity[2:]
+def stage_file(path, content, identity=None):
     with path.open("xb") as output:
         output.write(content)
-        os.fchown(output.fileno(), uid, gid)
-        os.fchmod(output.fileno(), mode)
+        if identity is not None:
+            mode, uid, gid = identity[2:]
+            os.fchown(output.fileno(), uid, gid)
+            os.fchmod(output.fileno(), mode)
         output.flush()
         os.fsync(output.fileno())
+
+
+def write_canonical_compose(deploy_dir, slug, path):
+    content = canonical_render(deploy_dir, slug)
+    # Normal provisioning has always followed existing symlinks. Stage next to
+    # the resolved destination so atomic publication keeps that path behavior.
+    destination = path.resolve()
+    identity = file_identity(regular_file(destination)) if occupied(destination) else None
+    with tempfile.TemporaryDirectory(prefix=".provision-compose.", dir=destination.parent) as work:
+        replacement = Path(work) / COMPOSE
+        stage_file(replacement, content, identity)
+        if path.resolve() != destination:
+            raise PlanRefused("The Compose destination moved while rendering.")
+        if identity is None:
+            os.link(replacement, destination)
+        elif file_identity(regular_file(destination)) == identity:
+            os.replace(replacement, destination)
+        else:
+            raise PlanRefused("The existing Compose file changed while rendering.")
 
 
 def preserve_previous(directory, previous, installed, identity):
@@ -223,7 +243,9 @@ def regenerate(deploy_dir, directory, lock_path, rollback, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_subparsers(dest="mode", required=True)
-    modes.add_parser("render").add_argument("slug")
+    render = modes.add_parser("render", allow_abbrev=False)
+    render.add_argument("slug")
+    render.add_argument("--output", type=Path)
     guarded = modes.add_parser("regenerate", allow_abbrev=False)
     guarded.add_argument("slug", choices=("demo",))
     operation = guarded.add_mutually_exclusive_group(required=True)
@@ -234,7 +256,10 @@ def main():
     args = parser.parse_args()
     try:
         if args.mode == "render":
-            sys.stdout.buffer.write(canonical_render(DEPLOY_DIR, args.slug))
+            if args.output is None:
+                sys.stdout.buffer.write(canonical_render(DEPLOY_DIR, args.slug))
+            else:
+                write_canonical_compose(DEPLOY_DIR, args.slug, args.output)
         else:
             digest = args.apply if args.apply is not None else args.rollback
             if digest is not None and not re.fullmatch(r"[a-f0-9]{64}", digest):

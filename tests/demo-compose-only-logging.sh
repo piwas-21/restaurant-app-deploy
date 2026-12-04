@@ -22,6 +22,7 @@ import fcntl
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -62,6 +63,45 @@ lock.touch()
 base = project / mode.COMPOSE
 canonical = (fixture / "canonical.yml").read_bytes()
 assert mode.canonical_render(deploy, "demo") == canonical
+
+normal_output = fixture / "normal-compose.yml"
+normal_output.write_bytes(b"previous ordinary render\n")
+normal_output.chmod(0o640)
+normal_alias = fixture / "normal-alias.yml"
+normal_alias.symlink_to(normal_output.name)
+normal_identity = mode.file_identity(normal_output)[2:]
+try:
+    mode.write_canonical_compose(fixture / "missing-template", "demo", normal_alias)
+except FileNotFoundError:
+    pass
+else:
+    raise AssertionError("the missing canonical template did not fail")
+assert normal_alias.read_bytes() == b"previous ordinary render\n"
+
+
+def fail_staged_write(path, content, identity):
+    path.write_bytes(content[:16])
+    raise OSError("synthetic short write")
+
+
+with patch.object(mode, "stage_file", fail_staged_write):
+    try:
+        mode.write_canonical_compose(deploy, "demo", normal_alias)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("the injected renderer write failure did not fail")
+assert normal_alias.read_bytes() == b"previous ordinary render\n"
+mode.write_canonical_compose(deploy, "demo", normal_alias)
+assert normal_alias.is_symlink() and normal_output.read_bytes() == canonical
+assert mode.file_identity(normal_output)[2:] == normal_identity
+new_output = fixture / "new-normal-compose.yml"
+umask_before = os.umask(0o027)
+try:
+    mode.write_canonical_compose(deploy, "demo", new_output)
+finally:
+    os.umask(umask_before)
+assert new_output.read_bytes() == canonical and stat.S_IMODE(new_output.stat().st_mode) == 0o640
 original_raw = yaml.safe_load(canonical)
 for service in mode.APP_SERVICES:
     del original_raw["services"][service]["logging"]

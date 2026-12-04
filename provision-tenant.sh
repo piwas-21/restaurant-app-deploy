@@ -1005,7 +1005,7 @@ PY
 fi
 
 echo "==> Render docker-compose.yml"
-python3 ./tenants/render_tenant_compose.py render "$SLUG" > "$TENANT_DIR/docker-compose.yml"
+python3 ./tenants/render_tenant_compose.py render "$SLUG" --output "$TENANT_DIR/docker-compose.yml"
 
 echo "==> Database (role + db on the shared postgres, idempotent)"
 PGUSER="$(grep '^POSTGRES_USER=' .env | cut -d= -f2- || true)"
