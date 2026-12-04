@@ -158,6 +158,57 @@ def refuses(action, phrase):
         raise AssertionError("the Demo rollout should have failed")
 
 
+def validate_lock(path):
+    with mode.hold_deploy_lock(path, os.geteuid()) as require_current:
+        require_current()
+
+
+lock_dir = fixture / "shared-locks"
+lock_dir.mkdir()
+lock_dir.chmod(0o1777)
+shared_lock = lock_dir / lock.name
+shared_lock.touch()
+shared_lock.chmod(0o664)
+validate_lock(shared_lock)
+lock_dir.chmod(0o777)
+refuses(lambda: validate_lock(shared_lock), "directory is not trusted")
+lock_dir.chmod(0o1777)
+shared_lock.chmod(0o666)
+refuses(lambda: validate_lock(shared_lock), "trusted regular file")
+shared_lock.chmod(0o664)
+real_stat = os.stat
+
+
+def unexpected_owner(path, *args, **kwargs):
+    result = real_stat(path, *args, **kwargs)
+    if path == shared_lock.name and kwargs.get("dir_fd") is not None:
+        fields = list(result)
+        fields[stat.ST_UID] = os.geteuid() + 1
+        return os.stat_result(fields)
+    return result
+
+
+with patch.object(os, "stat", unexpected_owner):
+    refuses(lambda: validate_lock(shared_lock), "trusted regular file")
+alias = lock_dir / "alias"
+alias.symlink_to(shared_lock.name)
+refuses(lambda: validate_lock(alias), "trusted regular file")
+alias.unlink()
+os.link(shared_lock, alias)
+refuses(lambda: validate_lock(shared_lock), "trusted regular file")
+alias.unlink()
+os.mkfifo(alias)
+refuses(lambda: validate_lock(alias), "trusted regular file")
+alias.unlink()
+with mode.hold_deploy_lock(shared_lock, os.geteuid()) as require_current:
+    # Unrelated directory entries can change while a valid lock is held.
+    alias.mkdir()
+    require_current()
+    alias.rmdir()
+    shared_lock.rename(alias)
+    shared_lock.touch()
+    refuses(require_current, "identity changed")
+
 digest = run()
 assert len(digest) == 64 and not backup.exists()
 with lock.open("rb") as held:

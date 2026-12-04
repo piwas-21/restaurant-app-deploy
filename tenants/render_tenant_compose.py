@@ -2,6 +2,7 @@
 """Render managed tenant Compose, with a guarded logging-only refresh for Demo."""
 
 import argparse
+from contextlib import contextmanager
 import copy
 import fcntl
 import hashlib
@@ -224,14 +225,53 @@ def publish(directory, installed, identity, candidate, expected_model, rollback)
             raise
 
 
+def lock_identity(entry):
+    return entry.st_dev, entry.st_ino, entry.st_mode, entry.st_uid, entry.st_gid
+
+
+@contextmanager
+def hold_deploy_lock(path, tenant_uid):
+    actor_uid = os.geteuid()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent_info = os.fstat(parent)
+        # A sticky shared directory protects the entry owned by a trusted writer.
+        writable = parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        sticky = parent_info.st_mode & stat.S_ISVTX
+        if parent_info.st_uid not in (0, actor_uid) or (writable and not sticky):
+            raise PlanRefused("The deployment lock directory is not trusted.")
+        named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (not stat.S_ISREG(named.st_mode) or named.st_nlink != 1 or named.st_mode & stat.S_IWOTH
+                or named.st_uid not in (0, actor_uid, tenant_uid)):
+            raise PlanRefused("The deployment lock must be a trusted regular file with one link.")
+        lock = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            def require_current():
+                current_parent = os.stat(path.parent, follow_symlinks=False)
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                opened = os.fstat(lock)
+                if (lock_identity(current_parent) != lock_identity(parent_info)
+                        or lock_identity(current) != lock_identity(named)
+                        or lock_identity(opened) != lock_identity(named)
+                        or current.st_nlink != 1 or opened.st_nlink != 1):
+                    raise PlanRefused("The deployment lock identity changed.")
+
+            require_current()
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require_current()
+            yield require_current
+        finally:
+            os.close(lock)
+    finally:
+        os.close(parent)
+
+
 def regenerate(deploy_dir, directory, lock_path, rollback, digest):
-    with os.fdopen(os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as lock:
-        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-            raise PlanRefused("The deployment lock is not a regular file.")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with hold_deploy_lock(lock_path, directory.stat().st_uid) as require_current:
         snapshot = sample(deploy_dir, directory, rollback)
         if snapshot != sample(deploy_dir, directory, rollback):
             raise PlanRefused("Demo changed during the Compose-only plan.")
+        require_current()
         expected, installed, identity, candidate, expected_model = snapshot
         if digest is None:
             print(f"Demo Compose {'rollback' if rollback else 'apply'} plan digest {expected}")
