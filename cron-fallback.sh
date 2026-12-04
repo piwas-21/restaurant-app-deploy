@@ -76,7 +76,16 @@ if [[ "$DRY" -eq 0 ]]; then
   trap 'rm -- "$response_body"' EXIT
 fi
 
-log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
+log() {
+  local entry
+  printf -v entry '%s %s' "$(date -u +%FT%TZ)" "$*"
+  # The box crontab already appends stdout to the log. Write to that descriptor once.
+  if [[ "$LOG" -ef /proc/self/fd/1 ]]; then
+    printf '%s\n' "$entry"
+  else
+    printf '%s\n' "$entry" | tee -a "$LOG"
+  fi
+}
 
 rc=0
 for ep in "${TARGETS[@]}"; do
