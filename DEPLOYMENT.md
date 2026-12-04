@@ -1888,8 +1888,9 @@ Review each reported file before removing it.
 The full syncs and staging registry-only sync take `/tmp/rumi-deploy.lock`
 first and the `caddy-tenants` lifecycle lock second, for the entire remote
 transfer. They refuse a pending Caddy activation. The Actions wrapper uses the
-box's existing `caddy-lifecycle.sh` and `caddy-tenants` directory. First-time
-setup still seeds those files through the [box setup](#box-setup)
+box's Bash login shell, existing `caddy-lifecycle.sh` and `caddy-tenants` directory.
+The receiver command also supports macOS openrsync for guarded operator transfers.
+First-time setup still seeds those files through the [box setup](#box-setup)
 before regular syncs begin.
 
 - A `docker-compose.prod.yml` change takes effect on the next `./deploy.sh`.
