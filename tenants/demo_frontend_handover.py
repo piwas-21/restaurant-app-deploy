@@ -25,6 +25,7 @@ PROJECT = "demo-frontend-handover"
 SLOT = "frontend-demo-b"
 NETWORK = "deploy_rumi"
 MENU_PATH = "/fr/menu"
+BACKEND_VERSION = "/api/version"
 SHA256_PREFIX = "sha256:"
 DIGEST = re.compile(SHA256_PREFIX + r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -39,6 +40,13 @@ SLOT_DEFINITION_FILE = "slot.json"
 IDENTITIES_FILE = "identity.json"
 CANDIDATE_RECEIPT_FILE = "candidate.json"
 ASSET_MANIFEST_FILE = "assets.json"
+ARCHIVE_WINDOW_SECONDS = 3600
+ARCHIVE_BUCKET_SECONDS = 100
+SELECTOR_FILE = STATE / "selected"
+CADDYFILE = "/etc/caddy/Caddyfile"
+STANDBY_ADDRESS = f"{SLOT}:3000"
+DRAIN_TIMEOUT_SECONDS = 60
+DRAIN_QUIET_SECONDS = 5
 
 
 class MenuMetadata(HTMLParser):
@@ -128,6 +136,71 @@ def inspect_container(container_id):
     container, = json.loads(docker("inspect", container_id))
     require(container["Id"] == container_id)
     return container
+
+
+def caddy_command(*args):
+    return docker("compose", "-f", "docker-compose.prod.yml", "exec", "-T", "caddy", *args)
+
+
+def caddy_admin(path):
+    return json.loads(caddy_command("wget", "-qO-", f"http://127.0.0.1:2019{path}"))
+
+
+def verify_loaded_route():
+    expected = json.loads(caddy_command("caddy", "adapt", "--config", CADDYFILE, "--adapter", "caddyfile"))
+    require(expected == caddy_admin("/config/"))
+
+
+def print_verified_incumbent(host):
+    identities = demo_identities()
+    request(host, BACKEND_VERSION, identities["backend"]["revision"])
+    _, payload = fetch(host, "/api/frontend/version")
+    versions = json.loads(payload)
+    require(revision_matches(identities["frontend"]["revision"], versions["frontend"]["commit"]))
+    require(revision_matches(identities["backend"]["revision"], versions["backend"]["commit"]))
+    require(demo_identities() == identities)
+    print(hashlib.sha256(json.dumps(identities, sort_keys=True).encode()).hexdigest())
+
+
+def select_slot(role):
+    trusted_directory(STATE)
+    checked_slots(role)
+    verify_loaded_route()
+    if SELECTOR_FILE.exists() or SELECTOR_FILE.is_symlink():
+        require(SELECTOR_FILE.is_file() and not SELECTOR_FILE.is_symlink())
+        require(SELECTOR_FILE.read_bytes() == b"candidate\n")
+        if role == "prior":
+            SELECTOR_FILE.unlink()
+    elif role == "candidate":
+        with tempfile.NamedTemporaryFile(dir=STATE) as staged:
+            staged.write(b"candidate\n")
+            staged.flush()
+            os.fsync(staged.fileno())
+            os.link(staged.name, SELECTOR_FILE)
+    sync_directory(STATE)
+
+
+def require_standby_idle(legacy=False):
+    require(not SELECTOR_FILE.exists() and not SELECTOR_FILE.is_symlink())
+    if not slot_compose("ps", "--status", "running", "-q", SLOT).strip():
+        return
+    verify_loaded_route()
+    checked_slots("candidate")
+    deadline = time.monotonic() + DRAIN_TIMEOUT_SECONDS
+    quiet_since = None
+    while time.monotonic() < deadline:
+        entries = [item for item in caddy_admin("/reverse_proxy/upstreams") if item["address"] == STANDBY_ADDRESS]
+        require(len(entries) == 1 or legacy and not entries)
+        pending = entries[0]["num_requests"] if entries else 0
+        require(type(pending) is int and pending >= 0)
+        if pending:
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = time.monotonic()
+        elif time.monotonic() - quiet_since >= DRAIN_QUIET_SECONDS:
+            return
+        time.sleep(1)
+    raise ValueError("Standby drain was not observed")
 
 
 def demo_compose(*args):
@@ -230,6 +303,8 @@ def preflight(digest, revision, host):
         trusted_directory(have)
         archive = have / previous.removeprefix(SHA256_PREFIX)
         require(not archive.exists() and not archive.is_symlink())
+        unavailable = (have / "selector", archive.with_suffix(".retired"))
+        require(not any(path.exists() or path.is_symlink() for path in unavailable))
     identities = {"prior": prior, "candidate": candidate, "host": host,
                   "previousDigest": previous, "candidateDigest": digest}
     return identities, slot_definition(pinned)
@@ -264,32 +339,53 @@ def prepare_candidate():
     active = checked_slots("candidate")
     save(STATE / CANDIDATE_RECEIPT_FILE, active)
     direct_ready("candidate")
-    request(host, "/api/version", identities["prior"]["backend"]["revision"])
+    request(host, BACKEND_VERSION, identities["prior"]["backend"]["revision"])
     publish_assets(identities["previousDigest"], digest, host, identities["prior"]["frontend"]["id"], active["id"])
+
+
+def raise_walk_error(error):
+    raise error
 
 
 def publish_assets(previous, candidate, host, old_id, candidate_id):
     have = ROOT / "frontend-assets"
     have.mkdir(mode=0o755, exist_ok=True)
     trusted_directory(have)
+    sync_directory(ROOT)
     archive = have / previous.removeprefix(SHA256_PREFIX)
     require(not archive.exists() and not archive.is_symlink())
     for subdir, container in (("prior-static", old_id), ("candidate-static", candidate_id)):
         target = STATE / subdir
         target.mkdir(mode=0o700)
         docker("cp", f"{container}:{STATIC}", str(target), timeout=45)
+    expires = (int(time.time()) + ARCHIVE_WINDOW_SECONDS) // ARCHIVE_BUCKET_SECONDS * ARCHIVE_BUCKET_SECONDS
     bundle = Path(run(sys.executable, "-I", "-B", "prepare-frontend-handover-assets.py",
                       "--previous-static", str(STATE / "prior-static"), "--candidate-static", str(STATE / "candidate-static"),
                       "--output-parent", str(STATE), "--slug", "demo", "--host", host, "--slot", "b",
                       "--previous-digest", previous, "--candidate-digest", candidate,
-                      "--archive-parent", "/srv/tenants", "--expires", str(int(time.time()) + 3600),
+                      "--archive-parent", "/srv/tenants", "--expires", str(expires),
                       timeout=45).decode().strip())
     require(bundle.parent.resolve() == STATE.resolve())
     (bundle / "files").mkdir(exist_ok=True)
-    (bundle / "route.caddy.fragment").rename(STATE / "assets.caddy")
+    (bundle / "route.caddy.fragment").unlink()
     (bundle / "manifest.json").rename(STATE / ASSET_MANIFEST_FILE)
+    with (STATE / ASSET_MANIFEST_FILE).open("rb") as manifest:
+        os.fsync(manifest.fileno())
+    sync_directory(STATE)
     (bundle / "files").rename(archive)
+    for folder, _, _ in os.walk(archive, topdown=False, onerror=raise_walk_error):
+        sync_directory(Path(folder))
+    sync_directory(have)
     bundle.rmdir()
+    with tempfile.TemporaryDirectory(prefix=".selector-", dir=have) as scratch:
+        staged = Path(scratch) / "selector"
+        staged.mkdir()
+        for bucket in range(int(time.time()) // ARCHIVE_BUCKET_SECONDS, expires // ARCHIVE_BUCKET_SECONDS):
+            (staged / f"b-{bucket}").symlink_to(f"../{archive.name}")
+        require(any(staged.iterdir()))
+        sync_directory(staged)
+        staged.rename(have / "selector")
+    sync_directory(have)
     for subdir in ("prior-static", "candidate-static"):
         shutil.rmtree(STATE / subdir)
 
@@ -371,7 +467,7 @@ def edge_ready(role):
     version = json.loads(body)
     require(revision_matches(active["revision"], version["frontend"]["commit"]))
     require(revision_matches(backend, version["backend"].get("commit")))
-    request(host, "/api/version", backend)
+    request(host, BACKEND_VERSION, backend)
     _, menu = fetch(host, MENU_PATH)
     _, robots = fetch(host, "/robots.txt")
     verify_demo_bake(host, menu.decode(), robots.decode())
@@ -388,8 +484,10 @@ def edge_ready(role):
             require(policies == [b"private, no-store"])
 
 
-def remove_candidate():
+def remove_candidate(mode="selector"):
+    require(mode in ("selector", "legacy"))
     checked_slots("prior")
+    require_standby_idle(legacy=mode == "legacy")
     candidate = slot_compose("ps", "-a", "-q", SLOT).decode().strip()
     if candidate:
         details = inspect_container(candidate)
@@ -404,30 +502,65 @@ def remove_candidate():
     remove_archive()
 
 
-def remove_archive():
-    state = read_json(STATE / IDENTITIES_FILE)
-    previous = state["previousDigest"]
-    require(DIGEST.fullmatch(previous))
-    archive = ROOT / "frontend-assets" / previous.removeprefix(SHA256_PREFIX)
-    if not archive.exists() and not archive.is_symlink():
-        return
-    require(archive.resolve() == archive)
-    manifest = read_json(STATE / ASSET_MANIFEST_FILE)
-    require(manifest["previousDigest"] == previous)
-    expected = {entry["path"].lstrip("/"): entry for entry in manifest["files"]}
+def verify_archive_files(directory, expected, partial):
+    require(directory.resolve() == directory)
+    trusted_directory(directory)
     files = set()
-    for path in archive.rglob("*"):
+    for path in directory.rglob("*"):
         require(not path.is_symlink())
         if path.is_file():
-            relative = path.relative_to(archive).as_posix()
+            relative = path.relative_to(directory).as_posix()
             entry = expected[relative]
             require(path.stat().st_size == entry["bytes"])
             require(hashlib.sha256(path.read_bytes()).hexdigest() == entry["sha256"])
             files.add(relative)
         else:
             require(path.is_dir())
-    require(files == expected.keys())
-    shutil.rmtree(archive)
+    require(files == expected.keys() or partial)
+
+
+def remove_archive():
+    state = read_json(STATE / IDENTITIES_FILE)
+    previous = state["previousDigest"]
+    require(DIGEST.fullmatch(previous))
+    archive = ROOT / "frontend-assets" / previous.removeprefix(SHA256_PREFIX)
+    selector = archive.parent / "selector"
+    retired = archive.with_suffix(".retired")
+    if not any(path.exists() or path.is_symlink() for path in (archive, selector, retired)):
+        return
+    manifest = read_json(STATE / ASSET_MANIFEST_FILE)
+    require(manifest["previousDigest"] == previous)
+    expected = {entry["path"].lstrip("/"): entry for entry in manifest["files"]}
+    if retired.exists() or retired.is_symlink():
+        # A detached archive can be partially collected after an interrupted rollback.
+        require(not any(path.exists() or path.is_symlink() for path in (archive, selector)))
+        verify_archive_files(retired, expected, partial=True)
+    else:
+        verify_archive_files(archive, expected, partial=False)
+        if selector.exists() or selector.is_symlink():
+            trusted_directory(selector)
+            entries = list(selector.iterdir())
+            require(all(re.fullmatch(r"b-\d+", entry.name, re.ASCII) and entry.is_symlink()
+                        and os.readlink(entry) == f"../{archive.name}" for entry in entries))
+            shutil.rmtree(selector)
+            sync_directory(archive.parent)
+        archive.rename(retired)
+        sync_directory(archive.parent)
+    shutil.rmtree(retired)
+    sync_directory(archive.parent)
+
+
+def finish_handover():
+    trusted_directory(STATE)
+    checked_slots("prior")
+    require(not SELECTOR_FILE.exists() and not SELECTOR_FILE.is_symlink())
+    require(not slot_compose("ps", "-a", "-q", SLOT).strip())
+    finished = Path(tempfile.mkdtemp(prefix=".demo-frontend-finished-", dir=STATE.parent))
+    STATE.rename(finished / "state")
+    sync_directory(finished)
+    sync_directory(STATE.parent)
+    shutil.rmtree(finished)
+    sync_directory(STATE.parent)
 
 
 def require_staging_locks():
@@ -452,7 +585,8 @@ def main(args):
     require_staging_locks()
     command, *values = args
     {"preflight": preflight, "arm": arm_candidate, "prepare": prepare_candidate, "direct": direct_ready,
-     "edge": edge_ready, "remove": remove_candidate}[command](*values)
+     "edge": edge_ready, "remove": remove_candidate, "select": select_slot,
+     "loaded": verify_loaded_route, "incumbent": print_verified_incumbent, "finish": finish_handover}[command](*values)
 
 
 if __name__ == "__main__":

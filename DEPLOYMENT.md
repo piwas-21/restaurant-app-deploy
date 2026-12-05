@@ -1513,42 +1513,65 @@ RUMI rolls through the frontend `deploy.yml` workflow. Demo follows `develop` th
 
 #### Staging Demo frontend handover
 
-Use the opt-in canary during a planned staging Demo window. First stage the
-reviewed frontend image locally under its immutable GHCR digest. Both the actual
-Demo image and the replacement need distinct OCI revision prefixes for served
-readback. The candidate must
-be a Demo build for the current canonical host. Leave the Demo ingress overlays
-and alias phase unset. Confirm there is enough memory for an extra 512 MiB
-frontend and space for two temporary image static exports.
+Install the Demo selector once during the approved shared-edge maintenance
+window. The plan binds the canonical Demo route, the reviewed selector render
+and the current Caddy configuration. Installation reloads shared Caddy and
+verifies the previously serving Demo frontend and backend before completing.
+Run public checks for all sites on the edge throughout this operation.
 
 ```bash
 cd /opt/rumi/deploy
+./handover-demo-frontend.sh --plan-selector
+./handover-demo-frontend.sh --install-selector <plan-digest>
+```
+
+To remove the selector while no handover is active, use
+`--plan-remove-selector` and `--remove-selector <plan-digest>` in an approved
+shared-edge window. Full Demo reprovisioning, teardown and HSTS route changes
+require the selector to be removed first. Ordinary image refresh continues to
+use the incumbent whenever no handover is active. Before syncing a later
+release that changes the Demo selector render, remove the existing selector
+using its installed release. Then install the new render in the approved
+edge window.
+
+For each staging canary, stage the reviewed Demo frontend image locally under
+its immutable GHCR digest. Both frontends must have distinct OCI revision
+prefixes for served readback. The candidate must be baked for the canonical
+Demo host. Leave the Demo ingress overlays and alias phase unset. Confirm there
+is room for an extra 512 MiB frontend and two temporary static exports.
+
+```bash
 ./handover-demo-frontend.sh --apply <image-sha256-digest> <full-source-revision>
 ./handover-demo-frontend.sh --rollback
 ```
 
 Apply takes the host deploy lock, Demo writer lease and Caddy lifecycle lock
-in that order. It publishes the verified rollback record in one step before
-starting the alternate frontend. It retains the original frontend and backend container identities,
-starts only a separate frontend on the existing private Docker network, and checks
-the candidate’s served revision, health, baked menu canonical and crawler policy.
-The pinned image supplies the slot's Docker healthcheck. The retained-asset
-readback budget and the container-local readiness address come from
-`tenants/demo-frontend-handover-probes.json`.
-It validates both Caddy bases before reloading. The new route keeps the prior
-immutable assets available for one hour, limited to verified old-only paths.
-The deployment verifies their exact content and checks both served revisions.
+in that order. It records both exact image identities before starting the
+alternate frontend. It verifies the loaded Caddy configuration, the healthy
+incumbent and the candidate’s revision, health, menu canonical and crawler
+policy before selecting the candidate. The canary switch and rollback use an
+atomic file selector. They do not reload Caddy. Only Demo frontend routes use
+the selector. The backend, uploads, aliases and other hosted sites keep their
+existing routing. The container-local readiness address and asset readback
+budget come from `tenants/demo-frontend-handover-probes.json`.
 
-The handover state blocks ordinary Demo writers and controlled Caddy recreation
-until rollback. Keep manual Docker and tenant changes out of that window as they
-do not take these locks. Observe the normal Demo homepage, menu, backend
-version and a browser tab opened on the old frontend. Rollback restores the
-previous route, proves the original frontend and backend are serving, and
-removes the owned alternate container and verified archive. Use rollback even
-after a refused candidate if it left handover state. If there is a pending Caddy
-activation, conflicting identity or incomplete state, keep both slots and use
-the Caddy recovery procedure before retrying. This canary ends with rollback;
-use the ordinary release workflow for a permanent rollout.
+A candidate 404 for an approved immutable URL can serve the exact old-only asset
+from the Demo archive for up to one hour. Retention ends on a 100-second UTC
+boundary, rounded down from the one-hour deadline. The edge stops resolving
+expired buckets even if the files have not yet been collected. The command
+verifies both served revisions and the bytes and cache policy of all retained
+assets. During the public canary, observe Demo’s homepage, menu, backend
+version, a browser tab opened on the old frontend and traffic to sibling sites.
+
+Rollback removes the selection, verifies the incumbent is serving, and waits
+for the exact standby upstream to stay idle before removing the standby and
+archive. If the drain or identity readback fails, leave both slots and the
+handover state in place. Retry rollback after resolving the failure. Use
+rollback after a refused candidate if it left handover state. The state blocks
+ordinary Demo writers and controlled Caddy recreation until rollback completes.
+For an interrupted selector installation with a Caddy activation record, use
+the Caddy recovery procedure before retrying. This canary ends with rollback.
+Use the ordinary release workflow for a permanent rollout.
 
 ```text
 frontend build-image (main) → frontend release-tenant-images.yml

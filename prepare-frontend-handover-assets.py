@@ -181,7 +181,9 @@ def copy_asset(previous, relative, expected, target):
         with target.open("xb") as output:
             if hash_stream(descriptor, output) != expected:
                 fail("An exported asset changed while preparing the overlap")
-        target.chmod(0o444)
+            output.flush()
+            os.fchmod(output.fileno(), stat.S_IRUSR)
+            os.fsync(output.fileno())
     finally:
         os.close(descriptor)
 

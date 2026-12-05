@@ -35,6 +35,7 @@ require_default_demo_ingress() {
 
 with_demo_route_locks() (
   acquire_demo_writer_lock || return "$?"
+  require_demo_route_without_selector || return 1
   with_caddy_lifecycle_lock "$@"
 )
 
