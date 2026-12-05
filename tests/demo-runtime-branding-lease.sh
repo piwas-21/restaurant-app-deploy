@@ -27,8 +27,12 @@ image = "sha256:" + "d" * 64
 other_image = "sha256:" + "f" * 64
 run_process = subprocess.run
 backend_ref = "backend:fixture"
-expected_up = ("docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "--pull", "never",
-               "--wait", "--wait-timeout", "180", "backend-demo")
+default_timeouts = {"renderer_seconds": 30, "compose_wait_seconds": 180, "compose_process_seconds": 210}
+
+
+def expected_up(wait):
+    return ("docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "--pull", "never",
+            "--wait", "--wait-timeout", str(wait), "backend-demo")
 
 
 def require_taken(path):
@@ -58,6 +62,10 @@ def check(root):
     writer.mkdir(parents=True)
     shutil.copyfile(source / "tenants/render-runtime-branding.py", writer / "render-runtime-branding.py")
     shutil.copytree(source / "tenants/templates", writer / "templates")
+    timeout_file = deploy / command.TIMEOUT_FILE
+    shutil.copyfile(source / command.TIMEOUT_FILE, timeout_file)
+    original_timeouts = timeout_file.read_text()
+    assert json.loads(original_timeouts) == default_timeouts
     def set_staging(host):
         (deploy / ".env").write_text(f"BOX_ROLE=staging\nSOFRA_STAGING_DOMAIN={host}\n")
 
@@ -87,7 +95,8 @@ services:
     lock.touch()
     events = []
     runtime = {command.BACKEND: old_container, command.FRONTEND: frontend}
-    controls = {"image": image, "render": True, "disturb_frontend": False, "recreate_failure": None}
+    controls = {"image": image, "render": True, "disturb_frontend": False, "recreate_failure": None,
+                "timeouts": default_timeouts}
     runtime_url = "https://branding.fixture.invalid/api/public/tenant-branding"
     os.environ["DOCKER_HOST"] = f"unix://{root}/absent.sock"
     for key in (*compose.ENV_OVERRIDES, "COMPOSE_PROJECT_NAME", "DOCKER_CONTEXT"):
@@ -122,7 +131,7 @@ services:
         if args[0] == sys.executable:
             expected = [sys.executable, str(writer / "render-runtime-branding.py"), "demo",
                         "--deploy-dir", str(deploy), "--tenants-dir", str(root), "--runtime-url", runtime_url]
-            assert args == expected
+            assert args == expected and kwargs["timeout"] == controls["timeouts"]["renderer_seconds"]
             events.append("render")
             if not controls["render"]:
                 return subprocess.CompletedProcess(args, 2, stdout="", stderr="synthetic refusal")
@@ -133,7 +142,8 @@ services:
             return result
         if args[:2] == ("docker", "compose") and "config" in args:
             return run_process(args, **kwargs)
-        assert args == expected_up and kwargs["cwd"] == directory, (args, kwargs)
+        assert args == expected_up(controls["timeouts"]["compose_wait_seconds"]) and kwargs["cwd"] == directory
+        assert kwargs["timeout"] == controls["timeouts"]["compose_process_seconds"]
         events.append("recreate backend")
         runtime[command.BACKEND] = old_container if runtime[command.BACKEND] == new_container else new_container
         failure = controls.pop("recreate_failure", None)
@@ -142,7 +152,7 @@ services:
         if failure in ("selection", "exit"):
             raise subprocess.CalledProcessError(1, args)
         if failure == "timeout":
-            raise subprocess.TimeoutExpired(args, 210)
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
         if controls["disturb_frontend"]:
             runtime[command.FRONTEND] = "1" * 64
         return subprocess.CompletedProcess(args, 0)
@@ -191,6 +201,25 @@ services:
         assert (directory / ".env").read_text() == initial_env
         assert (directory / "docker-compose.yml").read_text() == initial_compose
         print("PASS omitted or production URL and actor/group mismatch refuse before rendering")
+
+        with patch.object(command, "checked_model", side_effect=AssertionError("Compose ran with invalid timeouts")):
+            timeout_file.unlink()
+            refuses(apply, "Could not read the tracked Demo branding timeout file")
+            for invalid in ({**default_timeouts, "renderer_seconds": True},
+                            {**default_timeouts, "renderer_seconds": 0},
+                            {**default_timeouts, "compose_wait_seconds": 301},
+                            {**default_timeouts, "unexpected": 5}, {"renderer_seconds": 30}):
+                timeout_file.write_text(json.dumps(invalid))
+                refuses(apply, "positive integer")
+            for process_seconds in (180, 179):
+                timeout_file.write_text(json.dumps({**default_timeouts, "compose_process_seconds": process_seconds}))
+                refuses(apply, "process deadline must exceed")
+            for malformed in ("invalid json", '{"renderer_seconds": 30, "renderer_seconds": 20}'):
+                timeout_file.write_text(malformed)
+                refuses(apply, "Could not read the tracked Demo branding timeout file")
+        timeout_file.write_text(original_timeouts)
+        assert events == []
+        print("PASS missing, invalid, unbounded and misordered timeouts refuse before rendering or Compose work")
 
         overlay = directory / "docker-compose.override.yml"
         overlay.write_text("services:\n  backend-demo:\n    environment:\n      UNRELATED_FIXTURE_SETTING: shadowed\n")
@@ -258,6 +287,8 @@ services:
         print("PASS rendering and healthy backend-only recreation share both leases and preserve frontend identity")
 
         previous_config = (directory / ".env").read_bytes()
+        controls["timeouts"] = {"renderer_seconds": 20, "compose_wait_seconds": 90, "compose_process_seconds": 110}
+        timeout_file.write_text(json.dumps(controls["timeouts"]))
         set_staging("next-branding.fixture.invalid")
         runtime_url = "https://next-branding.fixture.invalid/api/public/tenant-branding"
         controls["recreate_failure"] = "exit"
@@ -266,7 +297,7 @@ services:
         assert (directory / ".env").read_bytes() == previous_config
         assert events == ["render", "recreate backend", "recreate backend"]
         events.clear()
-        print("PASS known Compose failure restores the exact previous file and retries the pinned backend once")
+        print("PASS configured timeouts are retained on verified recovery after confirmed Compose failure")
 
         controls["recreate_failure"] = "selection"
         with contextlib.redirect_stdout(io.StringIO()):

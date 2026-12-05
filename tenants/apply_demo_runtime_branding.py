@@ -2,7 +2,8 @@
 """Apply runtime branding and recreate only the pinned staging Demo backend under one lease."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+import json
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,16 @@ DEMO_DIR = TENANTS_DIR / "demo"
 FRONTEND = "frontend-demo"
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 CONFIG_FILES = ("docker-compose.yml", ".env")
+TIMEOUT_FILE = "tenants/demo-runtime-branding-timeouts.json"
+# Bound each subprocess by the existing five-minute host deploy lock wait budget.
+MAX_BRANDING_TIMEOUT_SECONDS = 300
+
+
+@dataclass(frozen=True)
+class BrandingTimeouts:
+    renderer_seconds: int
+    compose_wait_seconds: int
+    compose_process_seconds: int
 
 
 @dataclass(frozen=True)
@@ -56,6 +67,30 @@ def read_branding_file(path):
                 or describe_file(path.stat(follow_symlinks=False)) != initial):
             raise PlanRefused("A branding file or backup changed during readback.")
     return BrandingFile(contents, *initial)
+
+
+def unique_timeout_settings(entries):
+    settings = dict(entries)
+    if len(settings) != len(entries):
+        raise ValueError("Duplicate timeout configuration key.")
+    return settings
+
+
+def load_branding_timeouts(deploy):
+    try:
+        settings = json.loads(read_branding_file(deploy / TIMEOUT_FILE).data, object_pairs_hook=unique_timeout_settings)
+    except (OSError, ValueError, PlanRefused) as error:
+        raise PlanRefused(f"Could not read the tracked Demo branding timeout file: {TIMEOUT_FILE}.") from error
+    keys = {field.name for field in fields(BrandingTimeouts)}
+    if (not isinstance(settings, dict) or settings.keys() != keys
+            or any(type(value) is not int or not 0 < value <= MAX_BRANDING_TIMEOUT_SECONDS
+                   for value in settings.values())):
+        raise PlanRefused(f"Demo branding timeout settings must specify each timeout as a positive integer "
+                          f"no greater than {MAX_BRANDING_TIMEOUT_SECONDS} seconds.")
+    timeouts = BrandingTimeouts(**settings)
+    if timeouts.compose_process_seconds <= timeouts.compose_wait_seconds:
+        raise PlanRefused("The Compose process deadline must exceed the Compose health wait.")
+    return timeouts
 
 
 def snapshot_branding(directory):
@@ -129,12 +164,13 @@ def backend_identity(directory, model):
     return container, running_image
 
 
-def render_branding(deploy, directory, runtime_url):
+def render_branding(deploy, directory, runtime_url, timeouts):
     args = [sys.executable, str(deploy / "tenants/render-runtime-branding.py"), "demo",
             "--deploy-dir", str(deploy), "--tenants-dir", str(directory.parent)]
     if runtime_url is not None:
         args += ["--runtime-url", runtime_url]
-    result = subprocess.run(args, cwd=deploy, capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run(args, cwd=deploy, capture_output=True, text=True,
+                            timeout=timeouts.renderer_seconds, check=False)
     if result.returncode:
         raise PlanRefused("Runtime branding render failed before the backend recreate. Inspect any renderer backups.")
     suffix = re.fullmatch(r"Configured runtime branding for demo; no services restarted\. Backup suffix: "
@@ -145,10 +181,10 @@ def render_branding(deploy, directory, runtime_url):
     return suffix.group(1)
 
 
-def recreate_backend(directory):
+def recreate_backend(directory, timeouts):
     command = ("docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "--pull", "never",
-               "--wait", "--wait-timeout", "180", BACKEND)
-    subprocess.run(command, cwd=directory, capture_output=True, check=True, timeout=210)
+               "--wait", "--wait-timeout", str(timeouts.compose_wait_seconds), BACKEND)
+    subprocess.run(command, cwd=directory, capture_output=True, check=True, timeout=timeouts.compose_process_seconds)
 
 
 def failed_backend_container(directory, model, original_image, frontend):
@@ -162,7 +198,8 @@ def failed_backend_container(directory, model, original_image, frontend):
     return container
 
 
-def restore_failed_branding(deploy, directory, previous, rendered, suffix, backups, original_image, frontend, check_leases):
+def restore_failed_branding(deploy, directory, previous, rendered, suffix, backups, original_image, frontend,
+                            check_leases, timeouts):
     if len(backups) != 1:
         raise PlanRefused("Backend recreation failed. Automatic recovery requires exactly one changed file. "
                           "The renderer backups were preserved.")
@@ -193,7 +230,7 @@ def restore_failed_branding(deploy, directory, previous, rendered, suffix, backu
         checked_model(deploy, directory, previous.model)
         if snapshot_branding(directory) != restored_snapshot:
             raise PlanRefused("The restored files changed before the recovery recreate.")
-        recreate_backend(directory)
+        recreate_backend(directory, timeouts)
         model = checked_model(deploy, directory, previous.model)
         current, current_image = backend_identity(directory, model)
         if (current == failed_container or current_image != original_image
@@ -211,6 +248,7 @@ def apply(deploy, directory, lock_path, runtime_url):
     with (hold_deploy_lock(lock_path, directory.stat().st_uid) as require_deploy_lock,
           hold_demo_writer(deploy) as require_writer_lock):
         runtime_url, keys = intended_branding(deploy, runtime_url)
+        timeouts = load_branding_timeouts(deploy)
         model = checked_model(deploy, directory)
         previous = BrandingState(snapshot_branding(directory), model)
         require_reproducible_ownership(directory, previous.files)
@@ -224,7 +262,7 @@ def apply(deploy, directory, lock_path, runtime_url):
         check_leases()
         if snapshot_branding(directory) != previous.files:
             raise PlanRefused("Demo configuration changed before rendering. Backend recreation refused.")
-        suffix = render_branding(deploy, directory, runtime_url)
+        suffix = render_branding(deploy, directory, runtime_url, timeouts)
         rendered = BrandingState(snapshot_branding(directory), checked_model(deploy, directory))
         verify_branding_delta(previous.model, rendered.model, runtime_url, keys)
         backups = read_verified_backups(directory, previous.files, rendered.files, suffix)
@@ -237,10 +275,10 @@ def apply(deploy, directory, lock_path, runtime_url):
         if snapshot_branding(directory) != rendered.files:
             raise PlanRefused("Demo configuration changed after rendering. Backend recreation refused.")
         try:
-            recreate_backend(directory)
+            recreate_backend(directory, timeouts)
         except subprocess.CalledProcessError as error:
             restore_failed_branding(deploy, directory, previous, rendered, suffix, backups, previous_backend[1],
-                                    previous_frontend, check_leases)
+                                    previous_frontend, check_leases, timeouts)
             raise PlanRefused("Branding deployment failed. The previous configuration and same-image backend "
                               "were restored.") from error
         except subprocess.TimeoutExpired as error:
