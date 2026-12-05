@@ -1328,6 +1328,13 @@ imported fragment. A failed reload restores the prior fragment and checks the
 rollback before reporting the original failure. Teardown stops before changing
 containers or data if route removal fails. Keep the directory inode in place so
 every writer takes the same lock.
+
+A managed handover caller can supply paired candidate and rollback serving
+checks to `update_tenant_caddy_route`. Both checks run under the Caddy gate and
+before the activation record is cleared. A failed candidate readback restores
+the previous fragment and checks the previous service. If that rollback readback
+fails, the activation record stays in place and blocks further route writes.
+
 Whole-stack deployment holds this gate during Compose startup. A command that also
 needs `/tmp/rumi-deploy.lock` acquires that lock first, then the Caddy gate. A lock
 timeout means that the requested Caddy operation did not start. A hard interruption

@@ -65,6 +65,7 @@ reload_tenant_caddy_routes() {
 
 finish_caddy_route_update() {
   local status=$1 route=$2 pending=$3 restore=$4 reload_attempted=$5
+  local check_restored=$6
   trap - EXIT INT TERM
   if "$restore"; then
     if [[ -f "$pending/previous" ]]; then
@@ -82,6 +83,10 @@ finish_caddy_route_update() {
       echo "ERROR: previous file restored for '$route', but Caddy did not confirm the rollback; inspect before retrying" >&2
       exit 1
     fi
+    if [[ -n "$check_restored" ]] && ! "$check_restored" "$pending"; then
+      echo "ERROR: previous file restored for '$route', but serving readback did not confirm the rollback" >&2
+      exit 1
+    fi
     echo "ERROR: Caddy route update failed; restored previous file state for '$route'" >&2
   fi
   rm -r -- "$pending" || exit 1
@@ -90,11 +95,21 @@ finish_caddy_route_update() {
 
 # Run under with_caddy_lifecycle_lock. An optional renderer receives the output path.
 # An optional additional check receives the prepared transaction directory.
+# For a verified handover, provide both serving readback functions. Each receives
+# the transaction directory under the same lock, with the activation marker present.
+# Readbacks must be bounded and read-only.
 # With no renderer, remove the route. Stop before taking down the tenant on failure.
 update_tenant_caddy_route() (
   local slug=$1 renderer=${2:-} check_candidate=${3:-} pending
+  local check_live=${4:-} check_restored=${5:-}
   local route="caddy-tenants/$slug.caddy" restore=false reload_attempted=false
   [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{1,30}$ ]] || { echo 'ERROR: invalid Caddy tenant slug' >&2; return 1; }
+  if [[ -n "$check_live" || -n "$check_restored" ]]; then
+    if [[ -z "$check_live" || -z "$check_restored" ]] || ! declare -F "$check_live" "$check_restored" >/dev/null; then
+      echo 'ERROR: a verified Caddy handover requires both candidate and rollback readback functions' >&2
+      return 1
+    fi
+  fi
   require_clear_caddy_activation || return 1
   if [[ -L "$route" || ( -e "$route" && ! -f "$route" ) ]]; then
     echo "ERROR: refusing to replace unexpected Caddy route file '$route'" >&2
@@ -107,7 +122,7 @@ update_tenant_caddy_route() (
 
   # The import glob excludes this directory. Keep both versions on the same filesystem.
   pending=$(mktemp -d "caddy-tenants/.$slug.XXXXXXXX") || return 1
-  trap 'finish_caddy_route_update "$?" "$route" "$pending" "$restore" "$reload_attempted"' EXIT
+  trap 'finish_caddy_route_update "$?" "$route" "$pending" "$restore" "$reload_attempted" "$check_restored"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   if [[ -f "$route" ]]; then
@@ -135,6 +150,10 @@ update_tenant_caddy_route() (
 
   reload_attempted=true
   reload_tenant_caddy_routes || return 1
+  if [[ -n "$check_live" ]] && ! "$check_live" "$pending"; then
+    echo "ERROR: serving readback did not confirm the updated route for '$slug'" >&2
+    return 1
+  fi
   restore=false
   echo "   applied Caddy route update for '$slug'"
 )
