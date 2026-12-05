@@ -1515,7 +1515,8 @@ RUMI rolls through the frontend `deploy.yml` workflow. Demo follows `develop` th
 
 Use the opt-in canary during a planned staging Demo window. First stage the
 reviewed frontend image locally under its immutable GHCR digest. Both the actual
-Demo image and the replacement need a known OCI revision. The candidate must
+Demo image and the replacement need distinct OCI revision prefixes for served
+readback. The candidate must
 be a Demo build for the current canonical host. Leave the Demo ingress overlays
 and alias phase unset. Confirm there is enough memory for an extra 512 MiB
 frontend and space for two temporary image static exports.
@@ -1527,7 +1528,8 @@ cd /opt/rumi/deploy
 ```
 
 Apply takes the host deploy lock, Demo writer lease and Caddy lifecycle lock
-in that order. It retains the original frontend and backend container identities,
+in that order. It publishes the verified rollback record in one step before
+starting the alternate frontend. It retains the original frontend and backend container identities,
 starts only a separate frontend on the existing private Docker network, and checks
 the candidate’s served revision, health, baked menu canonical and crawler policy.
 It validates both Caddy bases before reloading. The new route keeps the prior

@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote
 
@@ -68,8 +69,11 @@ def read_json(path):
 
 
 def save(path, payload):
-    with path.open("x", encoding="utf-8") as file:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as file:
         json.dump(payload, file, sort_keys=True)
+        file.flush()
+        os.fsync(file.fileno())
+        os.link(file.name, path)
 
 
 def trusted_directory(path):
@@ -82,7 +86,7 @@ def inspect_image(ref):
     require(DIGEST.fullmatch(image["Id"]))
     revision = image["Config"]["Labels"]["org.opencontainers.image.revision"]
     require(REVISION.fullmatch(revision))
-    return {"image": image["Id"], "revision": revision, "repoDigests": image.get("RepoDigests") or []}
+    return {"image": image["Id"], "revision": revision, "repoDigests": sorted(image.get("RepoDigests") or [])}
 
 
 def inspect_container(container_id):
@@ -176,6 +180,7 @@ def preflight(digest, revision, host):
     candidate = inspect_image(pinned)
     require(pinned in candidate["repoDigests"] and candidate["revision"] == revision)
     require(candidate["image"] != prior["frontend"]["image"])
+    require(candidate["revision"][:7] != prior["frontend"]["revision"][:7])
     old_image = inspect_image(prior["frontend"]["image"])
     previous, = [item.split("@", 1)[1] for item in old_image["repoDigests"] if item.startswith(FRONTEND_REPO + "@")]
     require(DIGEST.fullmatch(previous) and previous != digest)
@@ -185,14 +190,39 @@ def preflight(digest, revision, host):
         trusted_directory(have)
         archive = have / previous.removeprefix("sha256:")
         require(not archive.exists() and not archive.is_symlink())
-    return {"prior": prior, "candidate": candidate, "host": host, "previousDigest": previous}, slot_definition(pinned)
+    identities = {"prior": prior, "candidate": candidate, "host": host,
+                  "previousDigest": previous, "candidateDigest": digest}
+    return identities, slot_definition(pinned)
 
 
-def prepare_candidate(digest, revision, host):
-    trusted_directory(STATE)
+def arm_candidate(digest, revision, host):
     identities, definition = preflight(digest, revision, host)
-    save(STATE / "identity.json", identities)
-    save(STATE / "slot.json", definition)
+    route = STATE.parent / "demo.caddy"
+    require(route.is_file() and not route.is_symlink())
+    with tempfile.TemporaryDirectory(prefix=".demo-frontend-unarmed-", dir=STATE.parent) as scratch:
+        staged = Path(scratch)
+        save(staged / "identity.json", identities)
+        save(staged / "slot.json", definition)
+        prior = staged / "prior.caddy"
+        shutil.copy2(route, prior)
+        with prior.open("rb") as file:
+            os.fsync(file.fileno())
+        directory = os.open(staged, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        require(not STATE.exists() and not STATE.is_symlink())
+        # Publish one complete rollback record before any attempt to start a slot.
+        staged.rename(STATE)
+
+
+def prepare_candidate():
+    trusted_directory(STATE)
+    identities = read_json(STATE / "identity.json")
+    digest, host = identities["candidateDigest"], identities["host"]
+    current, definition = preflight(digest, identities["candidate"]["revision"], host)
+    require(identities == current and read_json(STATE / "slot.json") == definition)
     slot_compose("up", "-d", "--no-deps", "--pull", "never", SLOT)
     active = checked_slots("candidate")
     save(STATE / "candidate.json", active)
@@ -382,7 +412,7 @@ def require_staging_locks():
 def main(args):
     require_staging_locks()
     command, *values = args
-    {"preflight": preflight, "prepare": prepare_candidate, "direct": direct_ready,
+    {"preflight": preflight, "arm": arm_candidate, "prepare": prepare_candidate, "direct": direct_ready,
      "edge": edge_ready, "remove": remove_candidate}[command](*values)
 
 

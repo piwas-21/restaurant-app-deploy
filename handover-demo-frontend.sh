@@ -74,9 +74,8 @@ apply_demo_frontend_handover() {
     stop 'expected the canonical Demo route on the original frontend' || return 1
   [[ ! -e "$state" && ! -L "$state" ]] ||
     stop 'an existing Demo frontend handover needs operator review or rollback' || return 1
-  run_adapter preflight "$digest" "$revision" "$demo_domain" || return 1
-  mkdir -m 700 -- "$state" && cp -p -- "$route" "$state/prior.caddy" || return 1
-  run_adapter prepare "$digest" "$revision" "$demo_domain" || return 1
+  run_adapter arm "$digest" "$revision" "$demo_domain" || return 1
+  run_adapter prepare || return 1
   write_candidate_route || return 1
   handover_route_transaction candidate prior || return 1
   printf 'Demo frontend handover verified at %s (%s)\n' "$revision" "$digest"

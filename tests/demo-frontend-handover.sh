@@ -41,8 +41,16 @@ chmod() {
 run_adapter() {
   local step=$1 target=${2:-}
   case "$step:$target" in
-    preflight:*) [[ ! -e reject-preflight ]] ;;
-    prepare:*) : > "$state/assets.caddy"; touch alternate ;;
+    arm:*)
+      [[ ! -e reject-preflight ]] || return 1
+      mkdir -m 700 -- "$state"
+      cp -p -- "$route" "$state/prior.caddy"
+      ;;
+    prepare:*)
+      [[ ! -e interrupt-after-arm ]] || return 1
+      : > "$state/assets.caddy"
+      touch alternate
+      ;;
     direct:candidate) [[ ! -e unready && -f alternate ]] ;;
     direct:prior) [[ -f incumbent ]] ;;
     edge:prior) [[ -f incumbent && ! -e reject-prior ]] && cmp -s original.caddy active.caddy ;;
@@ -77,6 +85,13 @@ touch reject-preflight
 refuse locked_roll --apply "$digest" "$old_revision"
 [[ ! -e "$state" && ! -e alternate && ! -s reloads ]]
 rm reject-preflight
+
+touch interrupt-after-arm
+refuse locked_roll --apply "$digest" "$old_revision"
+[[ -d "$state" && ! -e alternate && ! -s reloads ]]
+locked_roll --rollback
+[[ ! -e "$state" && ! -e alternate && ! -s reloads ]]
+rm interrupt-after-arm
 
 touch unready
 refuse locked_roll --apply "$digest" "$old_revision"

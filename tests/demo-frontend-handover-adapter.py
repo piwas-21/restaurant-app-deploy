@@ -1,7 +1,9 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import signal
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -14,6 +16,38 @@ spec.loader.exec_module(handover)
 
 
 class DemoAdapterTest(unittest.TestCase):
+    def test_interrupted_arm_does_not_publish_incomplete_rollback_state(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            state = root / ".demo-frontend-handover"
+            original = b"fixture prior route\n"
+            (root / "demo.caddy").write_bytes(original)
+            route = {"prior": "fixture identity"}, {"services": {}}
+            real_save = handover.save
+
+            def interrupted_save(path, payload):
+                real_save(path, payload)
+                if path.name == "slot.json":
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            with patch.object(handover, "STATE", state), patch.object(handover, "preflight", return_value=route):
+                child = os.fork()
+                if child == 0:
+                    with patch.object(handover, "save", side_effect=interrupted_save):
+                        handover.arm_candidate("digest", "revision", "demo.example.invalid")
+                    os._exit(2)
+                _, status = os.waitpid(child, 0)
+                self.assertTrue(os.WIFSIGNALED(status))
+                self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+                self.assertFalse(state.exists())
+                self.assertEqual((root / "demo.caddy").read_bytes(), original)
+                staging, = root.glob(".demo-frontend-unarmed-*")
+                self.assertEqual(handover.read_json(staging / "slot.json"), route[1])
+                handover.arm_candidate("digest", "revision", "demo.example.invalid")
+                self.assertEqual(handover.read_json(state / "identity.json"), route[0])
+                self.assertEqual(handover.read_json(state / "slot.json"), route[1])
+                self.assertEqual((state / "prior.caddy").read_bytes(), original)
+
     def test_project_uses_only_the_pinned_frontend_and_preserves_service_budget(self):
         frontend = {
             "image": handover.FRONTEND_REPO + ":tenant-demo", "pull_policy": "always",
