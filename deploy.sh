@@ -23,6 +23,9 @@ echo "==> Preflight: required config present"
 # shellcheck source=tenant-feature-flags.sh
 source ./tenant-feature-flags.sh
 validate_table_account_env .env main-stack
+# shellcheck source=caddy-lifecycle.sh
+source ./caddy-lifecycle.sh
+require_no_demo_frontend_handover
 # shellcheck source=ingress-canary-compose.sh
 source ./ingress-canary-compose.sh
 select_edge_compose
@@ -164,10 +167,9 @@ else
 fi
 
 echo "==> Up"
-# shellcheck source=caddy-lifecycle.sh
-source ./caddy-lifecycle.sh
 apply_edge_stack() {
   require_clear_caddy_activation || return 1
+  require_no_demo_frontend_handover || return 1
   select_edge_compose || return 1
   "${EDGE_COMPOSE[@]}" up -d
 }

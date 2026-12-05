@@ -1511,6 +1511,40 @@ Next.js, so each active release-tracking tenant needs a build before its contain
 RUMI rolls through the frontend `deploy.yml` workflow. Demo follows `develop` through
 `build-demo-tenant.yml`.
 
+#### Staging Demo frontend handover
+
+Use the opt-in canary during a planned staging Demo window. First stage the
+reviewed frontend image locally under its immutable GHCR digest. Both the actual
+Demo image and the replacement need a known OCI revision. The candidate must
+be a Demo build for the current canonical host. Leave the Demo ingress overlays
+and alias phase unset. Confirm there is enough memory for an extra 512 MiB
+frontend and space for two temporary image static exports.
+
+```bash
+cd /opt/rumi/deploy
+./handover-demo-frontend.sh --apply <image-sha256-digest> <full-source-revision>
+./handover-demo-frontend.sh --rollback
+```
+
+Apply takes the host deploy lock, Demo writer lease and Caddy lifecycle lock
+in that order. It retains the original frontend and backend container identities,
+starts only a separate frontend on the existing private Docker network, and checks
+the candidate’s served revision, health, baked menu canonical and crawler policy.
+It validates both Caddy bases before reloading. The new route keeps the prior
+immutable assets available for one hour, limited to verified old-only paths.
+The deployment verifies their exact content and checks both served revisions.
+
+The handover state blocks ordinary Demo writers and controlled Caddy recreation
+until rollback. Keep manual Docker and tenant changes out of that window as they
+do not take these locks. Observe the normal Demo homepage, menu, backend
+version and a browser tab opened on the old frontend. Rollback restores the
+previous route, proves the original frontend and backend are serving, and
+removes the owned alternate container and verified archive. Use rollback even
+after a refused candidate if it left handover state. If there is a pending Caddy
+activation, conflicting identity or incomplete state, keep both slots and use
+the Caddy recovery procedure before retrying. This canary ends with rollback;
+use the ordinary release workflow for a permanent rollout.
+
 ```text
 frontend build-image (main) → frontend release-tenant-images.yml
   → list-release-tenants.sh from deploy/develop
