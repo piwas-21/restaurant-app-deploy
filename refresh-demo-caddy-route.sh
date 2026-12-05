@@ -7,6 +7,8 @@ fi
 
 # shellcheck source=caddy-lifecycle.sh
 source ./caddy-lifecycle.sh
+# shellcheck source=demo-writer-lock.sh
+source ./demo-writer-lock.sh
 # shellcheck source=ingress-canary-compose.sh
 source ./ingress-canary-compose.sh
 # shellcheck source=tenant-caddy-route.sh
@@ -22,6 +24,19 @@ tenant_dir=/opt/rumi/tenants/demo
 readonly route_stat_format='%a:%u:%g'
 
 stop() { printf 'ERROR: %s\n' "$1" >&2; return 1; }
+
+require_default_demo_ingress() {
+  if compose_file_is_set "$tenant_dir/.env" || ! select_edge_compose >/dev/null 2>&1 ||
+     [[ -n "$DEMO_INGRESS_EDGE_IP" ]]; then
+    stop 'Demo ingress is outside route maintenance scope'
+    return 1
+  fi
+}
+
+with_demo_route_locks() (
+  acquire_demo_writer_lock || return "$?"
+  with_caddy_lifecycle_lock "$@"
+)
 
 read_demo_domain() {
   python3 - "$registry" <<'PY'
@@ -81,6 +96,8 @@ def read_runtime():
         "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"
     ]:
         raise ValueError
+    if "sofra_ingress_demo" in container["NetworkSettings"]["Networks"]:
+        raise ValueError
     verify_mounts(service, container)
     expected_env = service["environment"]
     running_env = dict(entry.split("=", 1) for entry in container["Config"]["Env"])
@@ -125,7 +142,7 @@ PY_RUNTIME
 
 canonical_demo_route() {
   local output=$1
-  render_tenant_caddy_route "$output" demo "$demo_domain" active "$demo_upstream"
+  render_tenant_caddy_route "$output" demo "$demo_domain" active backend-demo
 }
 
 without_demo_hsts() {
@@ -270,8 +287,8 @@ check_demo_cold_base() {
   current_runtime=$(read_caddy_runtime) || return 1
   current_snapshot=$(read_route_snapshot "$current_runtime") || return 1
   current_domain=$(read_demo_domain 2>/dev/null) || return 1
-  [[ "$current_snapshot" == "$snapshot" && "$current_domain" == "$demo_domain" ]] &&
-    ! compose_file_is_set "$tenant_dir/.env" || return 1
+  [[ "$current_snapshot" == "$snapshot" && "$current_domain" == "$demo_domain" ]] || return 1
+  require_default_demo_ingress || return 1
   verify_demo_shadow "$pending" && verify_demo_delta || return 1
   if [[ "$operation" == rollback ]]; then
     cmp -s "$backup" "$pending/replacement" &&
@@ -283,13 +300,12 @@ check_demo_cold_base() {
 }
 
 refresh_demo_route_locked() {
-  local operation=$1 execute=$2 expected=${3:-} demo_domain demo_upstream
+  local operation=$1 execute=$2 expected=${3:-} demo_domain
   local runtime_fingerprint snapshot candidate_digest plan_digest
   require_clear_caddy_activation || return 1
   [[ -f "$route" && ! -L "$route" && -f "$cold_base" && ! -L "$cold_base" ]] || stop 'expected regular Demo route and staging Caddy base' || return 1
   demo_domain=$(read_demo_domain 2>/dev/null) || stop 'Demo registry entry is outside route maintenance scope' || return 1
-  demo_upstream=$(demo_ingress_api_upstream demo "$tenant_dir" "$route" 2>/dev/null) || return 1
-  [[ "$demo_upstream" == backend-demo ]] && ! compose_file_is_set "$tenant_dir/.env" || stop 'Demo ingress is outside route maintenance scope' || return 1
+  require_default_demo_ingress || return 1
   runtime_fingerprint=$(read_caddy_runtime) ||
     stop 'could not verify the mounted and cold Caddy runtime settings' || return 1
   snapshot=$(read_route_snapshot "$runtime_fingerprint") || stop 'could not verify both Caddy bases and current imports' || return 1
@@ -329,7 +345,7 @@ main() {
     stop 'expected the existing deploy lock' || return 1
   (
     flock -w 30 8 || { stop 'could not acquire the deploy lock'; return 1; }
-    with_caddy_lifecycle_lock refresh_demo_route_locked "$operation" "$execute" "$expected"
+    with_demo_route_locks refresh_demo_route_locked "$operation" "$execute" "$expected"
   ) 8< /tmp/rumi-deploy.lock
 }
 
