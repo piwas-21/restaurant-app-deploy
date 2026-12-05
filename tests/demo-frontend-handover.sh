@@ -48,7 +48,7 @@ run_adapter() {
       cp -p -- "$route" "$state/prior.caddy"
       ;;
     prepare:*)
-      [[ ! -e interrupt-after-arm ]] || return 1
+      [[ $(umask) == 0022 && ! -e interrupt-after-arm ]] || return 1
       touch alternate
       ;;
     direct:candidate) [[ ! -e unready && -f alternate ]] ;;
@@ -141,7 +141,11 @@ cmp selector.caddy active.caddy
 locked_roll --rollback
 rm reject-candidate
 
-locked_roll --apply "$digest" "$old_revision"
+(
+  umask 002
+  locked_roll --apply "$digest" "$old_revision"
+  [[ $(umask) == 0002 ]]
+)
 [[ -f incumbent && -f alternate && -f "$state/selected" && ! -s reloads ]]
 cmp selector.caddy "$route"
 cmp selector.caddy active.caddy
