@@ -25,6 +25,7 @@ PROJECT = "demo-frontend-handover"
 SLOT = "frontend-demo-b"
 NETWORK = "deploy_rumi"
 MENU_PATH = "/fr/menu"
+BACKEND_VERSION = "/api/version"
 SHA256_PREFIX = "sha256:"
 DIGEST = re.compile(SHA256_PREFIX + r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -152,7 +153,7 @@ def verify_loaded_route():
 
 def print_verified_incumbent(host):
     identities = demo_identities()
-    request(host, "/api/version", identities["backend"]["revision"])
+    request(host, BACKEND_VERSION, identities["backend"]["revision"])
     _, payload = fetch(host, "/api/frontend/version")
     versions = json.loads(payload)
     require(revision_matches(identities["frontend"]["revision"], versions["frontend"]["commit"]))
@@ -338,7 +339,7 @@ def prepare_candidate():
     active = checked_slots("candidate")
     save(STATE / CANDIDATE_RECEIPT_FILE, active)
     direct_ready("candidate")
-    request(host, "/api/version", identities["prior"]["backend"]["revision"])
+    request(host, BACKEND_VERSION, identities["prior"]["backend"]["revision"])
     publish_assets(identities["previousDigest"], digest, host, identities["prior"]["frontend"]["id"], active["id"])
 
 
@@ -466,7 +467,7 @@ def edge_ready(role):
     version = json.loads(body)
     require(revision_matches(active["revision"], version["frontend"]["commit"]))
     require(revision_matches(backend, version["backend"].get("commit")))
-    request(host, "/api/version", backend)
+    request(host, BACKEND_VERSION, backend)
     _, menu = fetch(host, MENU_PATH)
     _, robots = fetch(host, "/robots.txt")
     verify_demo_bake(host, menu.decode(), robots.decode())
@@ -539,7 +540,7 @@ def remove_archive():
         if selector.exists() or selector.is_symlink():
             trusted_directory(selector)
             entries = list(selector.iterdir())
-            require(all(re.fullmatch(r"b-[0-9]+", entry.name) and entry.is_symlink()
+            require(all(re.fullmatch(r"b-\d+", entry.name, re.ASCII) and entry.is_symlink()
                         and os.readlink(entry) == f"../{archive.name}" for entry in entries))
             shutil.rmtree(selector)
             sync_directory(archive.parent)

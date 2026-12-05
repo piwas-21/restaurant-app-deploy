@@ -149,7 +149,12 @@ class DemoAdapterTest(unittest.TestCase):
             marker = Path(directory) / "selected"
             ticks = [0]
             counters = iter([1, 0, 1, 0, 0, 0])
-            sample = lambda: [{"address": handover.STANDBY_ADDRESS, "num_requests": next(counters)}]
+
+            def sample(_path):
+                return [{"address": handover.STANDBY_ADDRESS, "num_requests": next(counters)}]
+
+            def monotonic():
+                return ticks[0]
 
             def sleep(seconds):
                 ticks[0] += seconds
@@ -157,8 +162,8 @@ class DemoAdapterTest(unittest.TestCase):
             with patch.object(handover, "SELECTOR_FILE", marker), patch.object(handover, "slot_compose", return_value=b"id"), \
                     patch.object(handover, "verify_loaded_route"), patch.object(handover, "checked_slots"), \
                     patch.object(handover, "DRAIN_TIMEOUT_SECONDS", 8), patch.object(handover, "DRAIN_QUIET_SECONDS", 2), \
-                    patch.object(handover.time, "monotonic", lambda: ticks[0]), patch.object(handover.time, "sleep", sleep), \
-                    patch.object(handover, "caddy_admin", side_effect=lambda *args: sample()):
+                    patch.object(handover.time, "monotonic", monotonic), patch.object(handover.time, "sleep", sleep), \
+                    patch.object(handover, "caddy_admin", side_effect=sample):
                 handover.require_standby_idle()
                 self.assertEqual(ticks[0], 5)
                 marker.touch()
