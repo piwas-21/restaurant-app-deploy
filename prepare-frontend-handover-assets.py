@@ -29,6 +29,7 @@ MAX_INVENTORY_BYTES = 256 * 1024**2
 MAX_RETAINED_FILES = 128
 MAX_RETAINED_BYTES = 32 * 1024**2
 MAX_TTL_SECONDS = 3600
+FILE_CHANGED = "Static file changed during verification"
 
 
 def fail(message):
@@ -53,12 +54,12 @@ def hash_stream(descriptor, output=None):
     while chunk := os.read(descriptor, 64 * 1024):
         size += len(chunk)
         if size > details.st_size:
-            fail("Static file changed during verification")
+            fail(FILE_CHANGED)
         digest.update(chunk)
         if output is not None:
             output.write(chunk)
     if size != details.st_size:
-        fail("Static file changed during verification")
+        fail(FILE_CHANGED)
     return {"bytes": size, "sha256": digest.hexdigest()}
 
 
@@ -68,6 +69,21 @@ def inspect_entry(name, descriptor, relative, seen):
     details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
     seen[relative.lower()] = (relative, stat.S_IFMT(details.st_mode))
     return details
+
+
+def hash_inventory_file(name, directory_fd, details, remaining_bytes):
+    if not stat.S_ISREG(details.st_mode):
+        fail("Static export contains a non-file entry")
+    if details.st_size > remaining_bytes:
+        fail("Static export exceeds its byte budget")
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    try:
+        entry = hash_stream(descriptor)
+    finally:
+        os.close(descriptor)
+    if entry["bytes"] != details.st_size:
+        fail(FILE_CHANGED)
+    return entry
 
 
 def inventory(root):
@@ -88,18 +104,8 @@ def inventory(root):
             details = inspect_entry(name, descriptor, relative, seen)
             if stat.S_ISDIR(details.st_mode):
                 continue
-            if not stat.S_ISREG(details.st_mode):
-                fail("Static export contains a non-file entry")
+            entries[relative] = hash_inventory_file(name, descriptor, details, MAX_INVENTORY_BYTES - size)
             size += details.st_size
-            if size > MAX_INVENTORY_BYTES:
-                fail("Static export exceeds its byte budget")
-            file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
-            try:
-                entries[relative] = hash_stream(file)
-                if entries[relative]["bytes"] != details.st_size:
-                    fail("Static file changed during verification")
-            finally:
-                os.close(file)
     if not entries:
         fail("Static export has no files")
     return entries, seen

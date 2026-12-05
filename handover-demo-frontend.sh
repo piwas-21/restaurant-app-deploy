@@ -63,6 +63,10 @@ verify_handover_restored() {
 
 handover_route_transaction() {
   local next_route=$1 previous_route=$2
+  case "$next_route:$previous_route" in
+    candidate:prior|prior:candidate) ;;
+    *) stop 'expected a Demo frontend route transaction between candidate and prior'; return 1 ;;
+  esac
   update_tenant_caddy_route demo render_handover_route verify_handover_ready \
     verify_handover_candidate verify_handover_restored >/dev/null 2>&1 ||
     stop 'Demo frontend activation failed. Keep the saved handover state and inspect the route before retrying.'
@@ -112,9 +116,10 @@ handover_demo_locked() {
 }
 
 main_handover() {
-  case "${1:-}:$#" in
+  local operation=${1:-} digest=${2:-} revision=${3:-}
+  case "$operation:$#" in
     --apply:3)
-      [[ "$2" =~ ^sha256:[a-f0-9]{64}$ && "$3" =~ ^[a-f0-9]{40}$ ]] || return 2 ;;
+      [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ && "$revision" =~ ^[a-f0-9]{40}$ ]] || return 2 ;;
     --rollback:1) ;;
     *) stop 'usage ./handover-demo-frontend.sh --apply DIGEST REVISION | --rollback'; return 2 ;;
   esac

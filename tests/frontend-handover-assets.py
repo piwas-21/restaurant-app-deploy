@@ -138,9 +138,10 @@ class AssetHandover(unittest.TestCase):
             copy(previous, relative, expected, target)
 
         prepare = source["prepare"]
+        arguments = argparse.Namespace(**self.args())
         with patch.dict(prepare.__globals__, {"copy_asset": mutate_before_copy}):
             with self.assertRaisesRegex(ValueError, "changed while preparing"):
-                prepare(argparse.Namespace(**self.args()))
+                prepare(arguments)
         self.assertFalse(any(self.output.iterdir()))
 
 

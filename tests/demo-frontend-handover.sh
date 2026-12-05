@@ -31,8 +31,9 @@ stat() {
   fi
 }
 chmod() {
-  if [[ "$1" == --reference=* && $(uname) == Darwin ]]; then
-    command chmod "$(command stat -f '%Lp' "${1#--reference=}")" "$2"
+  local reference=$1 target=${2:-}
+  if [[ "$reference" == --reference=* && $(uname) == Darwin ]]; then
+    command chmod "$(command stat -f '%Lp' "${reference#--reference=}")" "$target"
   else
     command chmod "$@"
   fi
@@ -80,6 +81,10 @@ render_tenant_caddy_route original.caddy demo "$domain" active backend-demo
 cp original.caddy "$route"
 cp original.caddy active.caddy
 touch reloads incumbent
+
+refuse handover_route_transaction candidate candidate
+grep -Fq 'expected a Demo frontend route transaction between candidate and prior' refusal
+[[ ! -s reloads ]]
 
 touch reject-preflight
 refuse locked_roll --apply "$digest" "$old_revision"

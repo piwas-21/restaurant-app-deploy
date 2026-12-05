@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Staging Demo slot adapter. Call only from the locked handover entry point."""
 
+from decimal import Decimal, InvalidOperation
 import fcntl
 import hashlib
 from html.parser import HTMLParser
@@ -24,13 +25,20 @@ PROJECT = "demo-frontend-handover"
 SLOT = "frontend-demo-b"
 NETWORK = "deploy_rumi"
 MENU_PATH = "/fr/menu"
-DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+SHA256_PREFIX = "sha256:"
+DIGEST = re.compile(SHA256_PREFIX + r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 DOMAIN = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)+")
+TENANT_FEATURE_TIMEOUT = re.compile(r"[1-9]\d{0,5}", re.ASCII)
 STATIC = "/app/.next/static/."
 PROBES = Path("tenants/demo-frontend-handover-probes.json")
 MAX_ASSET_READBACK_SECONDS = 120
+SLOT_CPU_LIMIT = 1
+SLOT_DEFINITION_FILE = "slot.json"
+IDENTITIES_FILE = "identity.json"
+CANDIDATE_RECEIPT_FILE = "candidate.json"
+ASSET_MANIFEST_FILE = "assets.json"
 
 
 class MenuMetadata(HTMLParser):
@@ -127,7 +135,7 @@ def demo_compose(*args):
 
 
 def slot_compose(*args):
-    return docker("compose", "--project-name", PROJECT, "-f", str(STATE / "slot.json"), *args)
+    return docker("compose", "--project-name", PROJECT, "-f", str(STATE / SLOT_DEFINITION_FILE), *args)
 
 
 def single_container(compose, service):
@@ -154,7 +162,7 @@ def demo_identities():
 
 
 def slot_definition(pinned):
-    model = json.loads(demo_compose("config", "--format", "json"))
+    model = json.loads(demo_compose("config", "--format", "json"), parse_float=Decimal)
     require(model["name"] == "tenant-demo")
     service = model["services"]["frontend-demo"]
     allowed = {"image", "pull_policy", "depends_on", "environment", "restart", "logging", "mem_limit",
@@ -164,16 +172,20 @@ def slot_definition(pinned):
     require(not service["networks"]["rumi"] and set(service.get("depends_on", {})) == {"backend-demo"})
     require(service["image"].startswith(FRONTEND_REPO + ":"))
     require(set(service.get("environment", {})) == {"TENANT_FEATURES_REQUEST_TIMEOUT_MS"})
-    require(re.fullmatch(r"[1-9][0-9]{0,5}", str(service["environment"]["TENANT_FEATURES_REQUEST_TIMEOUT_MS"])))
+    require(TENANT_FEATURE_TIMEOUT.fullmatch(str(service["environment"]["TENANT_FEATURES_REQUEST_TIMEOUT_MS"])))
     options = service["logging"]
     require(options == {"driver": "json-file", "options": {"max-file": "3", "max-size": "10m"}})
     require(service["restart"] == "unless-stopped" and int(service["mem_limit"]) == 512 * 1024 * 1024)
-    require(float(service["cpus"]) == 1.0 and set(model["networks"]) == {"rumi"})
+    try:
+        cpu_limit = Decimal(str(service["cpus"]))
+    except InvalidOperation:
+        raise ValueError from None
+    require(cpu_limit.is_finite() and cpu_limit == SLOT_CPU_LIMIT and set(model["networks"]) == {"rumi"})
     network = dict(model["networks"]["rumi"])
     require(network.pop("ipam", {}) == {})
     require(network == {"name": NETWORK, "external": True})
     slot = {key: value for key, value in service.items() if key not in {"depends_on", "command", "entrypoint"}}
-    slot.update(image=pinned, pull_policy="never")
+    slot.update(image=pinned, pull_policy="never", cpus=SLOT_CPU_LIMIT)
     return {"services": {SLOT: slot}, "networks": {"rumi": network}}
 
 
@@ -216,7 +228,7 @@ def preflight(digest, revision, host):
     have = ROOT / "frontend-assets"
     if have.exists() or have.is_symlink():
         trusted_directory(have)
-        archive = have / previous.removeprefix("sha256:")
+        archive = have / previous.removeprefix(SHA256_PREFIX)
         require(not archive.exists() and not archive.is_symlink())
     identities = {"prior": prior, "candidate": candidate, "host": host,
                   "previousDigest": previous, "candidateDigest": digest}
@@ -229,8 +241,8 @@ def arm_candidate(digest, revision, host):
     require(route.is_file() and not route.is_symlink())
     with tempfile.TemporaryDirectory(prefix=".demo-frontend-unarmed-", dir=STATE.parent) as scratch:
         staged = Path(scratch)
-        save(staged / "identity.json", identities)
-        save(staged / "slot.json", definition)
+        save(staged / IDENTITIES_FILE, identities)
+        save(staged / SLOT_DEFINITION_FILE, definition)
         prior = staged / "prior.caddy"
         shutil.copy2(route, prior)
         with prior.open("rb") as file:
@@ -244,13 +256,13 @@ def arm_candidate(digest, revision, host):
 
 def prepare_candidate():
     trusted_directory(STATE)
-    identities = read_json(STATE / "identity.json")
+    identities = read_json(STATE / IDENTITIES_FILE)
     digest, host = identities["candidateDigest"], identities["host"]
     current, definition = preflight(digest, identities["candidate"]["revision"], host)
-    require(identities == current and read_json(STATE / "slot.json") == definition)
+    require(identities == current and read_json(STATE / SLOT_DEFINITION_FILE) == definition)
     slot_compose("up", "-d", "--no-deps", "--pull", "never", SLOT)
     active = checked_slots("candidate")
-    save(STATE / "candidate.json", active)
+    save(STATE / CANDIDATE_RECEIPT_FILE, active)
     direct_ready("candidate")
     request(host, "/api/version", identities["prior"]["backend"]["revision"])
     publish_assets(identities["previousDigest"], digest, host, identities["prior"]["frontend"]["id"], active["id"])
@@ -260,7 +272,7 @@ def publish_assets(previous, candidate, host, old_id, candidate_id):
     have = ROOT / "frontend-assets"
     have.mkdir(mode=0o755, exist_ok=True)
     trusted_directory(have)
-    archive = have / previous.removeprefix("sha256:")
+    archive = have / previous.removeprefix(SHA256_PREFIX)
     require(not archive.exists() and not archive.is_symlink())
     for subdir, container in (("prior-static", old_id), ("candidate-static", candidate_id)):
         target = STATE / subdir
@@ -275,7 +287,7 @@ def publish_assets(previous, candidate, host, old_id, candidate_id):
     require(bundle.parent.resolve() == STATE.resolve())
     (bundle / "files").mkdir(exist_ok=True)
     (bundle / "route.caddy.fragment").rename(STATE / "assets.caddy")
-    (bundle / "manifest.json").rename(STATE / "assets.json")
+    (bundle / "manifest.json").rename(STATE / ASSET_MANIFEST_FILE)
     (bundle / "files").rename(archive)
     bundle.rmdir()
     for subdir in ("prior-static", "candidate-static"):
@@ -283,13 +295,13 @@ def publish_assets(previous, candidate, host, old_id, candidate_id):
 
 
 def checked_slots(role):
-    state = read_json(STATE / "identity.json")
+    state = read_json(STATE / IDENTITIES_FILE)
     require(demo_identities() == state["prior"])
     if role == "prior":
         return state["prior"]["frontend"]
     active = running_identity(single_container(slot_compose, SLOT), PROJECT, SLOT)
     require(all(active[key] == state["candidate"][key] for key in ("image", "revision")))
-    receipt = STATE / "candidate.json"
+    receipt = STATE / CANDIDATE_RECEIPT_FILE
     if receipt.exists() or receipt.is_symlink():
         require(active == read_json(receipt))
     verify_slot_alias(active["id"])
@@ -298,7 +310,7 @@ def checked_slots(role):
 
 def direct_ready(role):
     active = checked_slots(role)
-    state = read_json(STATE / "identity.json")
+    state = read_json(STATE / IDENTITIES_FILE)
     backend = state["prior"]["backend"]["revision"]
     _, base_url = readback_settings()
     probe = """
@@ -351,7 +363,7 @@ def request(host, path, revision):
 
 
 def edge_ready(role):
-    state = read_json(STATE / "identity.json")
+    state = read_json(STATE / IDENTITIES_FILE)
     active = checked_slots(role)
     host = state["host"]
     backend = state["prior"]["backend"]["revision"]
@@ -364,7 +376,7 @@ def edge_ready(role):
     _, robots = fetch(host, "/robots.txt")
     verify_demo_bake(host, menu.decode(), robots.decode())
     if role == "candidate":
-        manifest = read_json(STATE / "assets.json")
+        manifest = read_json(STATE / ASSET_MANIFEST_FILE)
         require(manifest["expiresAtUnix"] > time.time())
         readback_seconds, _ = readback_settings()
         deadline = time.monotonic() + readback_seconds
@@ -381,11 +393,11 @@ def remove_candidate():
     candidate = slot_compose("ps", "-a", "-q", SLOT).decode().strip()
     if candidate:
         details = inspect_container(candidate)
-        state = read_json(STATE / "identity.json")
+        state = read_json(STATE / IDENTITIES_FILE)
         labels = details["Config"]["Labels"]
         require(details["Image"] == state["candidate"]["image"] and labels["com.docker.compose.project"] == PROJECT)
         require(labels["com.docker.compose.service"] == SLOT)
-        receipt = STATE / "candidate.json"
+        receipt = STATE / CANDIDATE_RECEIPT_FILE
         if receipt.exists() or receipt.is_symlink():
             require(candidate == read_json(receipt)["id"])
         docker("rm", "-f", candidate)
@@ -393,14 +405,14 @@ def remove_candidate():
 
 
 def remove_archive():
-    state = read_json(STATE / "identity.json")
+    state = read_json(STATE / IDENTITIES_FILE)
     previous = state["previousDigest"]
     require(DIGEST.fullmatch(previous))
-    archive = ROOT / "frontend-assets" / previous.removeprefix("sha256:")
+    archive = ROOT / "frontend-assets" / previous.removeprefix(SHA256_PREFIX)
     if not archive.exists() and not archive.is_symlink():
         return
     require(archive.resolve() == archive)
-    manifest = read_json(STATE / "assets.json")
+    manifest = read_json(STATE / ASSET_MANIFEST_FILE)
     require(manifest["previousDigest"] == previous)
     expected = {entry["path"].lstrip("/"): entry for entry in manifest["files"]}
     files = set()

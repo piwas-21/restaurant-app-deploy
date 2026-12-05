@@ -91,17 +91,34 @@ class DemoAdapterTest(unittest.TestCase):
             self.assertEqual(slot["image"], pinned)
             self.assertEqual(slot["logging"], frontend["logging"])
             self.assertEqual(slot["pull_policy"], "never")
+            self.assertEqual(slot["cpus"], 1)
             self.assertNotIn("depends_on", slot)
             frontend["ports"] = ["3000:3000"]
             with self.assertRaises(ValueError):
                 handover.slot_definition(pinned)
+            del frontend["ports"]
+
+        model = json.dumps(source)
+        decimal_cpu = model.replace('"cpus": 1', '"cpus": 1.0')
+        with patch.object(handover, "demo_compose", return_value=decimal_cpu):
+            candidate = handover.slot_definition(pinned)
+            self.assertEqual(candidate["services"]["frontend-demo-b"]["cpus"], 1)
+        excessive_cpu = model.replace('"cpus": 1', '"cpus": 1.00000000000000000001')
+        with patch.object(handover, "demo_compose", return_value=excessive_cpu), self.assertRaises(ValueError):
+            handover.slot_definition(pinned)
+
+        frontend["environment"]["TENANT_FEATURES_REQUEST_TIMEOUT_MS"] = "1９"
+        invalid_timeout = json.dumps(source)
+        with patch.object(handover, "demo_compose", return_value=invalid_timeout), self.assertRaises(ValueError):
+            handover.slot_definition(pinned)
 
     def test_same_revision_or_noindex_does_not_replace_exact_demo_canonical(self):
         robots = "User-Agent: *\nDisallow: /\n"
         demo = '<link href="https://demo.example.invalid/fr/menu" rel="canonical"/>'
         handover.verify_demo_bake("demo.example.invalid", demo, robots)
+        classic = demo.replace("demo.", "classic.")
         with self.assertRaises(ValueError):
-            handover.verify_demo_bake("demo.example.invalid", demo.replace("demo.", "classic."), robots)
+            handover.verify_demo_bake("demo.example.invalid", classic, robots)
         with self.assertRaises(ValueError):
             handover.verify_demo_bake("demo.example.invalid", demo, robots + "Sitemap: injected\n")
 
