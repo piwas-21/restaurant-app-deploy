@@ -167,7 +167,8 @@ handover_demo_locked() {
   runtime_fingerprint=$(read_caddy_runtime) || return 1
   snapshot=$(read_route_snapshot "$runtime_fingerprint") || return 1
   case "$operation" in
-    --apply) apply_demo_frontend_handover "$@" ;;
+    # Rollback requires archive directories without group or world write access.
+    --apply) (umask 022; apply_demo_frontend_handover "$@") ;;
     --rollback) rollback_demo_frontend_handover ;;
     *) manage_selector_installation "$operation" "$@" ;;
   esac
