@@ -1376,7 +1376,11 @@ validates the complete shadow import set with both the mounted and cold-start
 bases, and reloads the running Caddy. It retains the exact previous fragment
 under `caddy-tenants/.demo-hsts-rollback`. Keep the prior file through acceptance.
 The operation only covers an already provisioned active Demo using legacy
-ingress. It does not provision Demo or restart any container.
+ingress. It takes the host deploy lock, then the Demo writer lease, then the
+Caddy lifecycle lock. Leave the staging Demo canary selectors unset and confirm
+Caddy has detached from the canary bridge before running this command. Apply
+rechecks the saved selectors and running Caddy attachment after validation.
+It does not provision Demo or restart any container.
 
 Before and after apply, record Caddy and Demo container IDs, start times and
 served app revisions. Check the existing HTTP redirect with a query string, the
