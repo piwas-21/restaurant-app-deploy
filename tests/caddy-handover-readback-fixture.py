@@ -271,9 +271,76 @@ import caddy-tenants/*.caddy
         expect(edge, BACKEND, 200, REVISION["backend"])
 
 
+def run_selector_fixture(root, caddy):
+    with ExitStack() as stack:
+        scratch = Path(stack.enter_context(TemporaryDirectory(prefix="caddy-selector-", dir="/tmp"))).resolve()
+        prior, candidate, backend = [FixtureUpstream(stack, role) for role in ("previous", "candidate", "backend")]
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            edge = listener.getsockname()[1]
+        endpoint = scratch / "admin.sock"
+        state = scratch / "state"
+        state.mkdir()
+        selector = scratch / "archive" / "selector"
+        selector.mkdir(parents=True)
+        retained = selector.parent / "prior-image"
+        archived = retained / ASSETS["previous"].lstrip("/")
+        archived.parent.mkdir(parents=True)
+        archived.write_bytes(BODY["previous"])
+        now = int(time.time()) // 100
+        for bucket in (now - 1, now, now + 1):
+            (selector / f"b-{bucket}").symlink_to("../prior-image")
+
+        render = """
+source ./tenant-caddy-route.sh
+source ./demo-frontend-selector-route.sh
+canonical_demo_route() { render_tenant_caddy_route "$1" demo "$TEST_ADDRESS" active backend-demo; }
+render_demo_selector_route /dev/stdout
+"""
+        host = f"http://{HOST}:{edge}"
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", render], cwd=root,
+                                env=dict(os.environ, TEST_ADDRESS=host), capture_output=True,
+                                text=True, timeout=5, check=True)
+        route = result.stdout.replace(f"{host} {{", f"{host} {{\n    bind 127.0.0.1", 1)
+        bindings = {"frontend-demo:3000": f"127.0.0.1:{prior.server_port}",
+                    "frontend-demo-b:3000": f"127.0.0.1:{candidate.server_port}",
+                    "backend-demo:8080": f"127.0.0.1:{backend.server_port}",
+                    "/srv/tenants/demo/frontend-assets/selector": str(selector),
+                    "/etc/caddy/tenants/.demo-frontend-handover": str(state)}
+        for placeholder, value in bindings.items():
+            assert placeholder in route, placeholder
+            route = route.replace(placeholder, value)
+        (scratch / "Caddyfile").write_text(f"{{\n admin unix/{endpoint}\n auto_https off\n persist_config off\n}}\n{route}")
+        log = scratch / "caddy.log"
+        with log.open("w", encoding="utf-8") as output:
+            process = subprocess.Popen([caddy, "run", "--config", "Caddyfile", "--adapter", "caddyfile"], cwd=scratch,
+                                       env=dict(os.environ, XDG_DATA_HOME=str(scratch), XDG_CONFIG_HOME=str(scratch)),
+                                       stdout=output, stderr=output)
+        stack.callback(stop_edge, process)
+        wait_for_edge(process, endpoint, edge, log)
+        for _ in range(3):
+            (state / "pending").write_text("candidate\n")
+            (state / "pending").replace(state / "selected")
+            readback(edge, "candidate", "edge")
+            name = ASSETS["previous"].rsplit("/", 1)[-1]
+            for bad in (f"chunks/./{name}", f"chunks/fake/../{name}", f"chunks//{name}"):
+                expect(edge, "/_next/static/" + bad, 404)
+            (state / "selected").unlink()
+            readback(edge, "previous", "edge")
+        (state / "selected").write_text("candidate\n")
+        for bucket in (now, now + 1):
+            (selector / f"b-{bucket}").unlink()
+        expect(edge, FRONTEND, 200, REVISION["candidate"])
+        expect(edge, ASSETS["previous"], 404)
+        assert archived.read_bytes() == BODY["previous"] and process.poll() is None
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "readback":
         readback(int(sys.argv[2]), sys.argv[3], sys.argv[4])
     else:
-        run_fixture(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+        source, binary = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+        run_fixture(source, binary)
+        run_selector_fixture(source, binary)
+        print("PASS: real Caddy switches and rolls back Demo using the rendered selector and expiring asset buckets")
         print("PASS: real Caddy handover readiness, retained asset, verified rollback and pending guard")

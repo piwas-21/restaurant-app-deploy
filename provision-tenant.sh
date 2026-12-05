@@ -60,6 +60,7 @@ if [[ "$SLUG" == demo ]]; then
   # shellcheck source=demo-writer-lock.sh
   source ./demo-writer-lock.sh
   acquire_demo_writer_lock
+  require_demo_route_without_selector
 elif [[ "$SLUG" == kebabdilhan || "$SLUG" == pidegrill-preview ]]; then
   # shellcheck source=managed-tenant-writer-lock.sh
   source ./managed-tenant-writer-lock.sh

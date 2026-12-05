@@ -8,6 +8,9 @@ fi
 # shellcheck source=refresh-demo-caddy-route.sh
 source ./refresh-demo-caddy-route.sh
 
+# shellcheck source=demo-frontend-selector-route.sh
+source ./demo-frontend-selector-route.sh
+
 state=caddy-tenants/.demo-frontend-handover
 adapter=tenants/demo_frontend_handover.py
 
@@ -15,23 +18,63 @@ run_adapter() {
   python3 -I -B "$adapter" "$@"
 }
 
-write_candidate_route() {
-  [[ -f "$state/assets.caddy" && ! -L "$state/assets.caddy" ]] || return 1
-  awk -v asset_file="$state/assets.caddy" '
-    $0 == "\thandle {" {
-      while ((asset_status = getline asset < asset_file) > 0) print asset
-      if (asset_status < 0) exit 1
-      close(asset_file)
-      found++
-    }
-    /^\t\treverse_proxy frontend-demo:3000$/ {
-      sub("frontend-demo:3000", "frontend-demo-b:3000")
-      changed++
-    }
-    { print }
-    END { if (found != 1 || changed != 2) exit 1 }
-  ' "$state/prior.caddy" > "$state/candidate.caddy"
-  chmod --reference="$state/prior.caddy" "$state/candidate.caddy"
+no_handover_state() {
+  [[ ! -e "$state" && ! -L "$state" ]]
+}
+
+has_expected_selector_route() {
+  render_demo_selector_route /dev/stdout | cmp -s "$route" -
+}
+
+render_selector_installation() {
+  local output=$1
+  if [[ "$selector_direction" == install ]]; then
+    render_demo_selector_route "$output" || return 1
+  else
+    canonical_demo_route "$output" || return 1
+  fi
+  chmod --reference="$route" "$output"
+}
+
+verify_selector_installation_candidate() {
+  local pending=$1
+  [[ $(sha256sum < "$pending/replacement") == "$selector_hash" ]] &&
+    validate_demo_shadow_and_snapshot "$pending" &&
+    verify_selector_installation_serving
+}
+
+verify_selector_installation_serving() {
+  run_adapter loaded && [[ $(run_adapter incumbent "$demo_domain") == "$incumbent_hash" ]]
+}
+
+manage_selector_installation() {
+  local operation=$1 expected=${2:-} selector_direction selector_hash incumbent_hash plan
+  no_handover_state || { stop 'resolve the Demo handover before changing the selector installation'; return 1; }
+  case "$operation" in
+    --plan-selector|--install-selector)
+      selector_direction=install
+      canonical_demo_route /dev/stdout | cmp -s "$route" - || return 1
+      selector_hash=$(render_demo_selector_route /dev/stdout | sha256sum) || return 1
+      ;;
+    --plan-remove-selector|--remove-selector)
+      selector_direction=remove
+      has_expected_selector_route || return 1
+      selector_hash=$(canonical_demo_route /dev/stdout | sha256sum) || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  run_adapter loaded || return 1
+  incumbent_hash=$(run_adapter incumbent "$demo_domain") || return 1
+  [[ "$incumbent_hash" =~ ^[a-f0-9]{64}$ ]] || return 1
+  plan=$(printf '%s\n' "$selector_direction" "$snapshot" "$selector_hash" "$incumbent_hash" | sha256sum) || return 1
+  plan=${plan%% *}
+  if [[ "$operation" == --plan-* ]]; then
+    printf 'Demo selector %s plan digest %s\n' "$selector_direction" "$plan"
+    return 0
+  fi
+  [[ "$expected" == "$plan" ]] || { stop 'Demo selector plan changed; rerun the plan'; return 1; }
+  update_tenant_caddy_route demo render_selector_installation verify_selector_installation_candidate \
+    verify_selector_installation_serving verify_selector_installation_serving
 }
 
 render_handover_route() {
@@ -74,28 +117,43 @@ handover_route_transaction() {
 
 apply_demo_frontend_handover() {
   local digest=$1 revision=$2
-  canonical_demo_route /dev/stdout | cmp -s "$route" - ||
-    stop 'expected the canonical Demo route on the original frontend' || return 1
-  [[ ! -e "$state" && ! -L "$state" ]] ||
-    stop 'an existing Demo frontend handover needs operator review or rollback' || return 1
-  run_adapter arm "$digest" "$revision" "$demo_domain" || return 1
+  has_expected_selector_route ||
+    { stop 'install the reviewed Demo frontend selector before handover'; return 1; }
+  no_handover_state ||
+    { stop 'an existing Demo frontend handover needs operator review or rollback'; return 1; }
+  run_adapter loaded && run_adapter arm "$digest" "$revision" "$demo_domain" || return 1
   run_adapter prepare || return 1
-  write_candidate_route || return 1
-  handover_route_transaction candidate prior || return 1
+  run_adapter direct candidate && run_adapter edge prior || return 1
+  if ! run_adapter select candidate || ! run_adapter edge candidate; then
+    if ! run_adapter select prior || ! run_adapter edge prior; then
+      stop 'Demo candidate and incumbent readback failed; preserve both slots and reconcile under the lease'
+      return 1
+    fi
+    stop 'Demo candidate verification failed; incumbent is selected and standby is retained for rollback cleanup'
+    return 1
+  fi
   printf 'Demo frontend handover verified at %s (%s)\n' "$revision" "$digest"
 }
 
-rollback_demo_frontend_handover() {
-  [[ -d "$state" && ! -L "$state" && $(stat -c '%a:%u' "$state") == "700:$(id -u)" ]] &&
-    [[ -f "$state/prior.caddy" && ! -L "$state/prior.caddy" ]] &&
-    canonical_demo_route /dev/stdout | cmp -s "$state/prior.caddy" - || return 1
+rollback_legacy_demo_frontend() {
+  canonical_demo_route /dev/stdout | cmp -s "$state/prior.caddy" - || return 1
   if ! cmp -s "$state/prior.caddy" "$route"; then
     [[ -f "$state/candidate.caddy" && ! -L "$state/candidate.caddy" ]] &&
       cmp -s "$state/candidate.caddy" "$route" || return 1
     handover_route_transaction prior candidate || return 1
   fi
-  run_adapter edge prior && run_adapter remove || return 1
-  rm -r -- "$state" || return 1
+  run_adapter edge prior && run_adapter remove legacy
+}
+
+rollback_demo_frontend_handover() {
+  [[ -d "$state" && ! -L "$state" && $(stat -c '%a:%u' "$state") == "700:$(id -u)" ]] &&
+    [[ -f "$state/prior.caddy" && ! -L "$state/prior.caddy" ]] || return 1
+  if has_expected_selector_route && cmp -s "$state/prior.caddy" "$route"; then
+    run_adapter select prior && run_adapter edge prior && run_adapter remove || return 1
+  else
+    rollback_legacy_demo_frontend || return 1
+  fi
+  run_adapter finish || return 1
   echo 'Prior Demo frontend verified and alternate slot removed'
 }
 
@@ -108,11 +166,11 @@ handover_demo_locked() {
   demo_domain=$(read_demo_domain 2>/dev/null) || return 1
   runtime_fingerprint=$(read_caddy_runtime) || return 1
   snapshot=$(read_route_snapshot "$runtime_fingerprint") || return 1
-  if [[ "$operation" == --apply ]]; then
-    apply_demo_frontend_handover "$@"
-  else
-    rollback_demo_frontend_handover
-  fi
+  case "$operation" in
+    --apply) apply_demo_frontend_handover "$@" ;;
+    --rollback) rollback_demo_frontend_handover ;;
+    *) manage_selector_installation "$operation" "$@" ;;
+  esac
 }
 
 main_handover() {
@@ -120,8 +178,9 @@ main_handover() {
   case "$operation:$#" in
     --apply:3)
       [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ && "$revision" =~ ^[a-f0-9]{40}$ ]] || return 2 ;;
-    --rollback:1) ;;
-    *) stop 'usage ./handover-demo-frontend.sh --apply DIGEST REVISION | --rollback'; return 2 ;;
+    --rollback:1|--plan-selector:1|--plan-remove-selector:1) ;;
+    --install-selector:2|--remove-selector:2) [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 2 ;;
+    *) stop 'usage ./handover-demo-frontend.sh --apply DIGEST REVISION | --rollback | --plan-selector | --install-selector HASH | --plan-remove-selector | --remove-selector HASH'; return 2 ;;
   esac
   [[ "$PWD" == /opt/rumi/deploy && -f .env && ! -L .env ]] &&
     [[ $(grep '^BOX_ROLE=' .env) == BOX_ROLE=staging ]] &&

@@ -6,8 +6,8 @@ fixture=$(mktemp -d)
 trap 'rm -r -- "$fixture"' EXIT
 cd "$fixture"
 mkdir -p caddy-tenants tenants/templates
-cp "$repo"/{handover-demo-frontend,refresh-demo-caddy-route,caddy-lifecycle,demo-writer-lock,ingress-canary-compose,tenant-caddy-route}.sh .
-cp "$repo/tenants/templates/site.caddy.tpl" tenants/templates/
+cp "$repo"/{handover-demo-frontend,refresh-demo-caddy-route,caddy-lifecycle,demo-writer-lock,ingress-canary-compose,tenant-caddy-route,demo-frontend-selector-route}.sh .
+cp "$repo/tenants/templates/"{site.caddy.tpl,demo-frontend-selector.caddy.inc} tenants/templates/
 touch Caddyfile.staging host.lock
 
 # shellcheck source=handover-demo-frontend.sh
@@ -49,17 +49,23 @@ run_adapter() {
       ;;
     prepare:*)
       [[ ! -e interrupt-after-arm ]] || return 1
-      : > "$state/assets.caddy"
       touch alternate
       ;;
     direct:candidate) [[ ! -e unready && -f alternate ]] ;;
     direct:prior) [[ -f incumbent ]] ;;
-    edge:prior) [[ -f incumbent && ! -e reject-prior ]] && cmp -s original.caddy active.caddy ;;
-    edge:candidate|edge:candidate-current)
-      [[ -f alternate && ! -e reject-candidate ]] &&
-        cmp -s "$state/candidate.caddy" active.caddy
+    loaded:*) cmp -s "$route" active.caddy ;;
+    incumbent:*)
+      [[ -f incumbent && ! -e reject-prior && ! -e "$state/selected" ]] &&
+        { [[ ! -s identity ]] && printf '%064d\n' 0 || cat identity; }
       ;;
-    remove:*) [[ -f incumbent ]] && rm -f alternate ;;
+    select:candidate) [[ -f alternate ]] && touch "$state/selected" ;;
+    select:prior) rm -f "$state/selected" ;;
+    edge:prior) [[ -f incumbent && ! -e reject-prior && ! -e "$state/selected" ]] ;;
+    edge:candidate) [[ -f alternate && ! -e reject-candidate && -f "$state/selected" ]] ;;
+    edge:candidate-current)
+      [[ -f alternate && ! -e reject-candidate ]] && cmp -s "$state/candidate.caddy" active.caddy ;;
+    remove:*) [[ -f incumbent && ! -e reject-drain && ! -e "$state/selected" ]] && rm -f alternate ;;
+    finish:*) [[ ! -e alternate ]] && rm -r "$state" ;;
     *) return 1 ;;
   esac
 }
@@ -86,6 +92,25 @@ refuse handover_route_transaction candidate candidate
 grep -Fq 'expected a Demo frontend route transaction between candidate and prior' refusal
 [[ ! -s reloads ]]
 
+refuse locked_roll --apply "$digest" "$old_revision"
+[[ ! -e "$state" && ! -e alternate && ! -s reloads ]]
+
+plan=$(locked_roll --plan-selector)
+refuse locked_roll --install-selector "$old_revision"
+[[ ! -e "$state" && ! -e alternate && ! -s reloads ]]
+printf '%064d\n' 1 > identity
+refuse locked_roll --install-selector "${plan##* }"
+[[ ! -s reloads ]]
+rm identity
+locked_roll --install-selector "${plan##* }"
+cmp "$route" active.caddy
+cp "$route" selector.caddy
+[[ $(< reloads) == reload ]]
+grep -Fq 'reverse_proxy backend-demo:8080 {' selector.caddy
+grep -Fq 'reverse_proxy @demoCandidate frontend-demo-b:3000' selector.caddy
+refuse require_demo_route_without_selector
+: > reloads
+
 touch reject-preflight
 refuse locked_roll --apply "$digest" "$old_revision"
 [[ ! -e "$state" && ! -e alternate && ! -s reloads ]]
@@ -100,8 +125,8 @@ rm interrupt-after-arm
 
 touch unready
 refuse locked_roll --apply "$digest" "$old_revision"
-cmp original.caddy "$route"
-cmp original.caddy active.caddy
+cmp selector.caddy "$route"
+cmp selector.caddy active.caddy
 [[ -f alternate && -d "$state" && ! -s reloads ]]
 refuse acquire_demo_writer_lock
 refuse require_no_demo_frontend_handover
@@ -111,20 +136,42 @@ rm unready
 
 touch reject-candidate
 refuse locked_roll --apply "$digest" "$old_revision"
-[[ $(< reloads) == $'reload\nreload' ]]
-cmp original.caddy active.caddy
+[[ -f alternate && -d "$state" && ! -e "$state/selected" && ! -s reloads ]]
+cmp selector.caddy active.caddy
 locked_roll --rollback
 rm reject-candidate
 
-: > reloads
 locked_roll --apply "$digest" "$old_revision"
-[[ -f incumbent && -f alternate && -d "$state" && $(< reloads) == reload ]]
-[[ $(grep -c 'reverse_proxy frontend-demo-b:3000' active.caddy) == 2 ]]
-grep -Fq 'reverse_proxy backend-demo:8080 {' active.caddy
+[[ -f incumbent && -f alternate && -f "$state/selected" && ! -s reloads ]]
+cmp selector.caddy "$route"
+cmp selector.caddy active.caddy
 refuse acquire_demo_writer_lock
+refuse locked_roll --plan-remove-selector
+touch reject-drain
+refuse locked_roll --rollback
+[[ ! -e "$state/selected" && -e alternate && ! -s reloads ]]
+rm reject-drain
+locked_roll --rollback
+cmp selector.caddy active.caddy
+[[ -f incumbent && ! -e alternate && ! -e "$state" && ! -s reloads ]]
+
+plan=$(locked_roll --plan-remove-selector)
+locked_roll --remove-selector "${plan##* }"
+cmp original.caddy active.caddy
+require_demo_route_without_selector
+[[ $(< reloads) == reload ]]
+
+# A staged handover recorded by the preceding deployed version stays reversible.
+mkdir -m 700 "$state"
+cp original.caddy "$state/prior.caddy"
+sed 's/frontend-demo:3000/frontend-demo-b:3000/g' original.caddy > "$state/candidate.caddy"
+cp "$state/candidate.caddy" "$route"
+cp "$route" active.caddy
+touch alternate
+: > reloads
 locked_roll --rollback
 cmp original.caddy active.caddy
-[[ -f incumbent && ! -e alternate && ! -e "$state" && $(< reloads) == $'reload\nreload' ]]
+[[ -f incumbent && ! -e alternate && ! -e "$state" && $(< reloads) == reload ]]
 
 python3 -B "$repo/tests/demo-frontend-handover-adapter.py"
 echo 'Demo handover controls passed'
