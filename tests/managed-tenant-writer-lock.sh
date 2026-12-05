@@ -155,6 +155,14 @@ import render_tenant_compose as compose
 
 lock = root / "legacy-deploy-lock"
 
+with patch.object(writer.os, "open", side_effect=AssertionError("Opened a path for an unsupported tenant")):
+    try:
+        with writer.opened_anchor(root, "demo"):
+            raise AssertionError("An unrelated tenant received a managed writer lease")
+    except writer.WriterLeaseRefused as refused:
+        assert "no managed writer lease" in str(refused)
+print("PASS unsupported benign tenant refused before opening any lease path")
+
 
 def require_taken(path):
     descriptor = os.open(path, os.O_RDONLY)

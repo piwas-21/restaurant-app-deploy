@@ -28,7 +28,11 @@ def identity(entry, owners):
 
 @contextmanager
 def opened_anchor(deploy_dir, slug):
-    if slug not in MANAGED_WRITERS:
+    if slug == "kebabdilhan":
+        leaf = "kebabdilhan"
+    elif slug == "pidegrill-preview":
+        leaf = "pidegrill-preview"
+    else:
         raise WriterLeaseRefused("This tenant has no managed writer lease.")
     with ExitStack() as cleanup:
         try:
@@ -40,7 +44,7 @@ def opened_anchor(deploy_dir, slug):
                 raise WriterLeaseRefused("The deploy checkout has an untrusted owner.")
             owners = (0, actor, root.st_uid)
             chain = [identity(root, owners)]
-            for component in ("tenants", "writer-leases", slug):
+            for component in ("tenants", "writer-leases", leaf):
                 descriptor = os.open(component, DIRECTORY_FLAGS, dir_fd=descriptor)
                 cleanup.callback(os.close, descriptor)
                 chain.append(identity(os.fstat(descriptor), owners))
