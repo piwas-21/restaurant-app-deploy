@@ -82,8 +82,8 @@ def exercise(directory, case):
             return {"fixture": "unrelated effective drift"}
         return before.model if env.read_bytes() == old_env else applied.model
 
-    def redo(_directory):
-        assert _directory == directory
+    def redo(_directory, timeouts):
+        assert _directory == directory and timeouts == verified_timeouts
         assert env.read_bytes() == old_env and compose.read_bytes() == old_compose
         attempted.append("backend redo")
         if case == "redo failed":
@@ -101,8 +101,11 @@ def exercise(directory, case):
         "redo failed": "previous file was restored. Exact backend recovery could not be verified",
     }
 
+    verified_timeouts = command.load_branding_timeouts(source)
+
     def restore():
-        command.restore_failed_branding(directory.parent, directory, before, applied, suffix, backups, pinned, frontend, check_leases)
+        command.restore_failed_branding(directory.parent, directory, before, applied, suffix, backups, pinned,
+                                        frontend, check_leases, verified_timeouts)
 
     with (patch.object(command, "configured_backend_image", return_value=other_image if case == "moving tag" else pinned),
           patch.object(command, "backend_image", return_value=other_image if case == "foreign backend" else pinned),

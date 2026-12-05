@@ -835,6 +835,13 @@ before the backend can be recreated. The command keeps the pinned local image an
 waits for readiness. Readback verifies the expected Compose model, the original
 backend image and the original frontend container ID.
 
+Sync `tenants/demo-runtime-branding-timeouts.json` with the operator scripts.
+Its defaults are 30 seconds for the renderer, 180 seconds for the Compose health
+wait and 210 seconds for the outer Compose process deadline. Each must be an
+integer from 1 to 300 and the process deadline must exceed the health wait.
+The wrapper validates the file before rendering and uses the same values for
+any verified recovery attempt.
+
 ```bash
 cd /opt/rumi/deploy
 python3 tenants/apply_demo_runtime_branding.py \
