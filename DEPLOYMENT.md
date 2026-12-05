@@ -1334,6 +1334,9 @@ checks to `update_tenant_caddy_route`. Both checks run under the Caddy gate and
 before the activation record is cleared. A failed candidate readback restores
 the previous fragment and checks the previous service. If that rollback readback
 fails, the activation record stays in place and blocks further route writes.
+The loopback Caddy fixture in `tests/staging-caddy-alias.sh` exercises both
+readbacks, verifies that the old immutable asset remains available after a
+healthy handover, and checks that an unverified rollback retains the record.
 
 Whole-stack deployment holds this gate during Compose startup. A command that also
 needs `/tmp/rumi-deploy.lock` acquires that lock first, then the Caddy gate. A lock
