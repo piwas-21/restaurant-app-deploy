@@ -34,3 +34,22 @@ acquire_demo_writer_lock() {
     return 1
   fi
 }
+
+# Route-changing operations cannot silently replace the installed stable route.
+# Ordinary image and Compose refreshes use only acquire_demo_writer_lock.
+require_demo_route_without_selector() {
+  local current=caddy-tenants/demo.caddy
+  if [[ -L "$current" || ( -e "$current" && ! -f "$current" ) ]]; then
+    echo 'ERROR: unexpected Demo route file' >&2
+    return 1
+  fi
+  if [[ -f "$current" ]]; then
+    local status=0
+    grep -Fq '@demoCandidate file {' "$current" || status=$?
+    if (( status == 0 )); then
+      echo 'ERROR: remove the reviewed Demo frontend selector before rewriting or retiring this route' >&2
+      return 1
+    fi
+    [[ "$status" == 1 ]] || return 1
+  fi
+}
