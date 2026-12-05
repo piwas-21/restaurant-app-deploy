@@ -81,3 +81,4 @@ jq -en --arg legacy "$legacy" --arg alias "$alias_host" \
 
 echo 'Classic staging shares the alias routes and defaults HSTS only when the response has no policy'
 python3 "$root/tests/caddy-hsts-fixture.py" "$root" "$CADDY_BIN" "$scratch"
+python3 -I -B "$root/tests/caddy-handover-readback-fixture.py" "$root" "$CADDY_BIN"

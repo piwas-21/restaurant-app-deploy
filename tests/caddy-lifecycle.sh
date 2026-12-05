@@ -63,6 +63,9 @@ case "$7" in
       kill -KILL "$PPID"
       exit 137
     fi
+    if [[ -f acknowledge-without-serving && "$current" == "$(< acknowledge-without-serving)" ]]; then
+      exit 0
+    fi
     # Apply before simulating a lost acknowledgement to test true rollback.
     printf '%s\n' "$current" > active
     if [[ -f refuse-next-reload ]]; then
@@ -101,6 +104,26 @@ refuse() {
   local status=0
   with_caddy_lifecycle_lock update_tenant_caddy_route "$@" || status=$?
   [[ $status == 1 ]]
+}
+
+check_readback_boundary() {
+  local pending=$1 status=0
+  flock -n -E 99 caddy-tenants true || status=$?
+  [[ "$status" == 99 && -f "$pending/activating" ]]
+}
+
+read_candidate() {
+  local pending=$1
+  check_readback_boundary "$pending" || return 1
+  printf 'read candidate\n' >> calls
+  [[ $(< active) == "$contents" && ! -f refuse-candidate-readback ]]
+}
+
+read_previous() {
+  local pending=$1
+  check_readback_boundary "$pending" || return 1
+  printf 'read previous\n' >> calls
+  cmp -s "$pending/previous" active
 }
 
 printf 'original\n' > caddy-tenants/demo.caddy
@@ -204,6 +227,52 @@ assert_calls $'validate absent\nreload absent'
 : > calls
 with_caddy_lifecycle_lock update_tenant_caddy_route demo
 [[ ! -s calls ]]
+
+# Serving checks run under the same lock as publication and cleanup.
+printf 'original\n' > caddy-tenants/demo.caddy
+printf 'original\n' > active
+contents=replacement
+refuse demo render '' read_candidate 2> callbacks.log
+grep -Fq 'requires both candidate and rollback readback functions' callbacks.log
+refuse demo render '' read_candidate missing_callback
+assert_state original
+[[ ! -s calls ]]
+
+with_caddy_lifecycle_lock update_tenant_caddy_route demo render '' read_candidate read_previous
+assert_state replacement
+assert_calls $'validate replacement\nreload replacement\nread candidate'
+require_clear_caddy_activation
+
+# A lost reload acknowledgement still requires a serving readback of the rollback.
+contents=next
+: > calls
+: > refuse-next-reload
+refuse demo render '' read_candidate read_previous
+assert_state replacement
+assert_calls $'validate next\nreload next\nreload replacement\nread previous'
+require_clear_caddy_activation
+
+: > calls
+: > refuse-candidate-readback
+refuse demo render '' read_candidate read_previous 2> callbacks.log
+grep -Fq 'serving readback did not confirm the updated route' callbacks.log
+assert_state replacement
+assert_calls $'validate next\nreload next\nread candidate\nreload replacement\nread previous'
+require_clear_caddy_activation
+
+# A successful reload acknowledgement without the previous service leaves evidence
+# and blocks another route change.
+: > calls
+printf 'replacement\n' > acknowledge-without-serving
+refuse demo render '' read_candidate read_previous 2> callbacks.log
+grep -Fq 'serving readback did not confirm the rollback' callbacks.log
+[[ $(< caddy-tenants/demo.caddy) == replacement && $(< active) == next ]]
+assert_calls $'validate next\nreload next\nread candidate\nreload replacement\nread previous'
+pending=$(find caddy-tenants -maxdepth 1 -type d -name '.demo.*' -print)
+[[ -f "$pending/activating" && $(< "$pending/previous") == replacement ]]
+refuse demo render 2> callbacks.log
+grep -Fq 'interrupted Caddy activation needs review' callbacks.log
+assert_calls $'validate next\nreload next\nread candidate\nreload replacement\nread previous'
 
 # Validate the direct manual Caddy wrapper uses the same inode and closes on exit.
 flock -n -E 99 caddy-tenants bash -c 'status=0; flock -n -E 99 caddy-tenants true || status=$?; [[ $status == 99 ]]'

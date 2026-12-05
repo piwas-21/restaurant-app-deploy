@@ -30,6 +30,8 @@ Choose these exact file lists in the staging host's local environments only when
 Rollback begins by restoring the saved Demo peer file list and recreating only its backend while Caddy still uses the dedicated alias. Restore the exact previous Demo Caddy fragment and reload under the same route gate. Read back the original route and ordinary health, then remove the saved Compose selections and recreate the two affected services from their original manifests and images. Remove only the verified empty canary bridge. Keep the saved original fragment and all bridge attachments available until strict is disabled and the original route is verified.
 
 The saved phases retain the canary through routine deployments until the selections are removed.
+The [Demo HSTS route-only command](../../DEPLOYMENT.md#refresh-only-the-managed-demo-caddy-route)
+requires the legacy phase. Finish the canary rollback and detach Caddy before using that command.
 
 ## Verify the render offline
 

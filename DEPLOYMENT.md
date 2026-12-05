@@ -1328,6 +1328,16 @@ imported fragment. A failed reload restores the prior fragment and checks the
 rollback before reporting the original failure. Teardown stops before changing
 containers or data if route removal fails. Keep the directory inode in place so
 every writer takes the same lock.
+
+A managed handover caller can supply paired candidate and rollback serving
+checks to `update_tenant_caddy_route`. Both checks run under the Caddy gate and
+before the activation record is cleared. A failed candidate readback restores
+the previous fragment and checks the previous service. If that rollback readback
+fails, the activation record stays in place and blocks further route writes.
+The loopback Caddy fixture in `tests/staging-caddy-alias.sh` exercises both
+readbacks, verifies that the old immutable asset remains available after a
+healthy handover, and checks that an unverified rollback retains the record.
+
 Whole-stack deployment holds this gate during Compose startup. A command that also
 needs `/tmp/rumi-deploy.lock` acquires that lock first, then the Caddy gate. A lock
 timeout means that the requested Caddy operation did not start. A hard interruption
@@ -1366,7 +1376,11 @@ validates the complete shadow import set with both the mounted and cold-start
 bases, and reloads the running Caddy. It retains the exact previous fragment
 under `caddy-tenants/.demo-hsts-rollback`. Keep the prior file through acceptance.
 The operation only covers an already provisioned active Demo using legacy
-ingress. It does not provision Demo or restart any container.
+ingress. It takes the host deploy lock, then the Demo writer lease, then the
+Caddy lifecycle lock. Leave the staging Demo canary selectors unset and confirm
+Caddy has detached from the canary bridge before running this command. Apply
+rechecks the saved selectors and running Caddy attachment after validation.
+It does not provision Demo or restart any container.
 
 Before and after apply, record Caddy and Demo container IDs, start times and
 served app revisions. Check the existing HTTP redirect with a query string, the
