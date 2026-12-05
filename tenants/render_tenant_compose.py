@@ -362,6 +362,8 @@ def hold_demo_writer(deploy_dir):
                 raise PlanRefused("The Demo writer lock directory changed.")
 
         require_current()
+        if occupied(deploy_dir / "caddy-tenants" / ".demo-frontend-handover"):
+            raise PlanRefused("Resolve the active Demo frontend handover before ordinary Demo writes.")
         yield require_current
     finally:
         os.close(writer)

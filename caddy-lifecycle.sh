@@ -21,6 +21,13 @@ require_clear_caddy_activation() {
   return 0
 }
 
+require_no_demo_frontend_handover() {
+  if [[ -e caddy-tenants/.demo-frontend-handover || -L caddy-tenants/.demo-frontend-handover ]]; then
+    echo 'ERROR: resolve the active Demo frontend handover before recreating Caddy' >&2
+    return 1
+  fi
+}
+
 caddy_exec() {
   docker compose -f docker-compose.prod.yml exec -T caddy "$@"
 }

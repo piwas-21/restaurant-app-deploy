@@ -270,7 +270,7 @@ verify_demo_shadow() {
   [[ "$seen" == "${#fragments[@]}" ]]
 }
 
-check_demo_cold_base() {
+validate_demo_shadow_and_snapshot() {
   local pending=$1 current_snapshot current_runtime current_domain cold_alias
   current_runtime=$(read_caddy_runtime) || return 1
   [[ "$current_runtime" == "$runtime_fingerprint" ]] || return 1
@@ -289,7 +289,12 @@ check_demo_cold_base() {
   current_domain=$(read_demo_domain 2>/dev/null) || return 1
   [[ "$current_snapshot" == "$snapshot" && "$current_domain" == "$demo_domain" ]] || return 1
   require_default_demo_ingress || return 1
-  verify_demo_shadow "$pending" && verify_demo_delta || return 1
+  verify_demo_shadow "$pending"
+}
+
+check_demo_cold_base() {
+  local pending=$1
+  validate_demo_shadow_and_snapshot "$pending" && verify_demo_delta || return 1
   if [[ "$operation" == rollback ]]; then
     cmp -s "$backup" "$pending/replacement" &&
       [[ $(stat -c "$route_stat_format" "$backup") == "$(stat -c "$route_stat_format" "$pending/replacement")" ]] || return 1
