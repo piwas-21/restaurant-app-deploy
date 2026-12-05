@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 
 ROOT = Path("/opt/rumi/tenants/demo")
@@ -29,7 +29,7 @@ REVISION = re.compile(r"[0-9a-f]{40}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 DOMAIN = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)+")
 STATIC = "/app/.next/static/."
-TIMEOUTS = Path("tenants/demo-frontend-handover-timeouts.json")
+PROBES = Path("tenants/demo-frontend-handover-probes.json")
 MAX_ASSET_READBACK_SECONDS = 120
 
 
@@ -70,12 +70,17 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
-def asset_readback_seconds():
-    settings = read_json(TIMEOUTS)
-    require(set(settings) == {"assetReadbackSeconds"})
+def readback_settings():
+    settings = read_json(PROBES)
+    require(set(settings) == {"assetReadbackSeconds", "directFrontendBaseUrl"})
     seconds = settings["assetReadbackSeconds"]
     require(type(seconds) is int and 0 < seconds <= MAX_ASSET_READBACK_SECONDS)
-    return seconds
+    direct = settings["directFrontendBaseUrl"]
+    address = urlsplit(direct)
+    require(address.scheme == "http" and address.hostname == "127.0.0.1" and address.port
+            and address.netloc == f"{address.hostname}:{address.port}"
+            and not (address.path or address.query or address.fragment))
+    return seconds, direct
 
 
 def save(path, payload):
@@ -192,7 +197,7 @@ def verify_slot_alias(candidate_id=None):
 
 def preflight(digest, revision, host):
     require(DIGEST.fullmatch(digest) and REVISION.fullmatch(revision) and DOMAIN.fullmatch(host))
-    asset_readback_seconds()
+    readback_settings()
     trusted_directory(ROOT)
     require(ROOT.resolve() == ROOT)
     verify_edge_mount()
@@ -295,9 +300,10 @@ def direct_ready(role):
     active = checked_slots(role)
     state = read_json(STATE / "identity.json")
     backend = state["prior"]["backend"]["revision"]
+    _, base_url = readback_settings()
     probe = """
       const read = async (path, type) => {
-        const reply = await fetch('http://127.0.0.1:3000' + path, {
+        const reply = await fetch(new URL(path, process.argv[3]), {
           headers: { Host: process.argv[1] }, redirect: 'error'
         });
         if (!reply.ok) throw Error();
@@ -309,7 +315,7 @@ def direct_ready(role):
     """
     for attempt in range(10):
         try:
-            results = docker("exec", active["id"], "node", "-e", probe, state["host"], MENU_PATH, timeout=7)
+            results = docker("exec", active["id"], "node", "-e", probe, state["host"], MENU_PATH, base_url, timeout=7)
             health, versions, menu, robots = json.loads(results)
             require(health["status"] == "healthy")
             require(revision_matches(active["revision"], versions["frontend"]["commit"]))
@@ -360,7 +366,8 @@ def edge_ready(role):
     if role == "candidate":
         manifest = read_json(STATE / "assets.json")
         require(manifest["expiresAtUnix"] > time.time())
-        deadline = time.monotonic() + asset_readback_seconds()
+        readback_seconds, _ = readback_settings()
+        deadline = time.monotonic() + readback_seconds
         for entry in manifest["files"]:
             require(time.monotonic() < deadline)
             head, contents = fetch(host, quote(entry["path"], safe="/"))

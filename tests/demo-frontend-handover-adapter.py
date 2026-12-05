@@ -17,13 +17,21 @@ spec.loader.exec_module(handover)
 
 class DemoAdapterTest(unittest.TestCase):
     def test_asset_readback_budget_is_a_bounded_integer(self):
-        with patch.object(handover, "read_json", return_value={"assetReadbackSeconds": 40}):
-            self.assertEqual(handover.asset_readback_seconds(), 40)
+        direct = "http://127.0.0.1:3000"
+        settings = {"assetReadbackSeconds": 40, "directFrontendBaseUrl": direct}
+        with patch.object(handover, "read_json", return_value=settings):
+            self.assertEqual(handover.readback_settings(), (40, direct))
         for invalid in (0, 121, True, "40"):
             with self.subTest(invalid=invalid), \
-                    patch.object(handover, "read_json", return_value={"assetReadbackSeconds": invalid}), \
+                    patch.object(handover, "read_json", return_value=dict(settings, assetReadbackSeconds=invalid)), \
                     self.assertRaises(ValueError):
-                handover.asset_readback_seconds()
+                handover.readback_settings()
+        for invalid in ("http://127.0.0.1", "https://127.0.0.1:3000", "http://other.example.test:3000",
+                        "http://account@127.0.0.1:3000", direct + "/path", direct + "?query", direct + "#fragment"):
+            with self.subTest(invalid=invalid), \
+                    patch.object(handover, "read_json", return_value=dict(settings, directFrontendBaseUrl=invalid)), \
+                    self.assertRaises(ValueError):
+                handover.readback_settings()
 
     def test_interrupted_arm_does_not_publish_incomplete_rollback_state(self):
         with TemporaryDirectory() as directory:

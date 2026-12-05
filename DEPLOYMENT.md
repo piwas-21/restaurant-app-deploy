@@ -1533,7 +1533,8 @@ starting the alternate frontend. It retains the original frontend and backend co
 starts only a separate frontend on the existing private Docker network, and checks
 the candidate’s served revision, health, baked menu canonical and crawler policy.
 The pinned image supplies the slot's Docker healthcheck. The retained-asset
-readback budget comes from `tenants/demo-frontend-handover-timeouts.json`.
+readback budget and the container-local readiness address come from
+`tenants/demo-frontend-handover-probes.json`.
 It validates both Caddy bases before reloading. The new route keeps the prior
 immutable assets available for one hour, limited to verified old-only paths.
 The deployment verifies their exact content and checks both served revisions.
