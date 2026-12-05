@@ -29,6 +29,8 @@ REVISION = re.compile(r"[0-9a-f]{40}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 DOMAIN = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)+")
 STATIC = "/app/.next/static/."
+TIMEOUTS = Path("tenants/demo-frontend-handover-timeouts.json")
+MAX_ASSET_READBACK_SECONDS = 120
 
 
 class MenuMetadata(HTMLParser):
@@ -68,6 +70,14 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
+def asset_readback_seconds():
+    settings = read_json(TIMEOUTS)
+    require(set(settings) == {"assetReadbackSeconds"})
+    seconds = settings["assetReadbackSeconds"]
+    require(type(seconds) is int and 0 < seconds <= MAX_ASSET_READBACK_SECONDS)
+    return seconds
+
+
 def save(path, payload):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as file:
         json.dump(payload, file, sort_keys=True)
@@ -92,9 +102,12 @@ def sync_directory(path):
 def inspect_image(ref):
     image, = json.loads(docker("image", "inspect", ref))
     require(DIGEST.fullmatch(image["Id"]))
-    revision = image["Config"]["Labels"]["org.opencontainers.image.revision"]
+    config = image["Config"]
+    revision = config["Labels"]["org.opencontainers.image.revision"]
     require(REVISION.fullmatch(revision))
-    return {"image": image["Id"], "revision": revision, "repoDigests": sorted(image.get("RepoDigests") or [])}
+    health = (config.get("Healthcheck") or {}).get("Test") or []
+    return {"image": image["Id"], "revision": revision, "repoDigests": sorted(image.get("RepoDigests") or []),
+            "healthcheck": bool(health and health[0] in ("CMD", "CMD-SHELL"))}
 
 
 def inspect_container(container_id):
@@ -179,6 +192,7 @@ def verify_slot_alias(candidate_id=None):
 
 def preflight(digest, revision, host):
     require(DIGEST.fullmatch(digest) and REVISION.fullmatch(revision) and DOMAIN.fullmatch(host))
+    asset_readback_seconds()
     trusted_directory(ROOT)
     require(ROOT.resolve() == ROOT)
     verify_edge_mount()
@@ -187,6 +201,7 @@ def preflight(digest, revision, host):
     pinned = f"{FRONTEND_REPO}@{digest}"
     candidate = inspect_image(pinned)
     require(pinned in candidate["repoDigests"] and candidate["revision"] == revision)
+    require(candidate["healthcheck"])
     require(candidate["image"] != prior["frontend"]["image"])
     require(candidate["revision"][:7] != prior["frontend"]["revision"][:7])
     old_image = inspect_image(prior["frontend"]["image"])
@@ -345,7 +360,7 @@ def edge_ready(role):
     if role == "candidate":
         manifest = read_json(STATE / "assets.json")
         require(manifest["expiresAtUnix"] > time.time())
-        deadline = time.monotonic() + 40
+        deadline = time.monotonic() + asset_readback_seconds()
         for entry in manifest["files"]:
             require(time.monotonic() < deadline)
             head, contents = fetch(host, quote(entry["path"], safe="/"))

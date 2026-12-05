@@ -16,6 +16,15 @@ spec.loader.exec_module(handover)
 
 
 class DemoAdapterTest(unittest.TestCase):
+    def test_asset_readback_budget_is_a_bounded_integer(self):
+        with patch.object(handover, "read_json", return_value={"assetReadbackSeconds": 40}):
+            self.assertEqual(handover.asset_readback_seconds(), 40)
+        for invalid in (0, 121, True, "40"):
+            with self.subTest(invalid=invalid), \
+                    patch.object(handover, "read_json", return_value={"assetReadbackSeconds": invalid}), \
+                    self.assertRaises(ValueError):
+                handover.asset_readback_seconds()
+
     def test_interrupted_arm_does_not_publish_incomplete_rollback_state(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
