@@ -176,6 +176,7 @@ class DemoAdapterTest(unittest.TestCase):
             state = root / "state"
             previous = "sha256:" + "1" * 64
             archive = root / "frontend-assets" / previous.removeprefix("sha256:")
+            archive.mkdir(mode=0o755, parents=True)
             relative = "_next/static/chunks/asset-12345678.js"
             entry = archive / relative
             entry.parent.mkdir(parents=True)
@@ -193,7 +194,7 @@ class DemoAdapterTest(unittest.TestCase):
                 self.assertTrue(entry.exists())
                 extra.unlink()
                 selector = archive.parent / "selector"
-                selector.mkdir()
+                selector.mkdir(mode=0o755)
                 (selector / "b-123").symlink_to(f"../{archive.name}")
                 retired = archive.with_suffix(".retired")
                 real_rmtree = handover.shutil.rmtree
