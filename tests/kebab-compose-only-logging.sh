@@ -27,6 +27,7 @@ import yaml
 
 root, fixture = map(Path, sys.argv[1:])
 fixture = fixture.resolve()
+sys.path.insert(0, str(root / "tenants"))
 spec = importlib.util.spec_from_file_location("provision_compose", root / "tenants/render_tenant_compose.py")
 mode = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mode)
@@ -40,6 +41,7 @@ deploy = fixture / "deploy"
 project = fixture / slug
 project.mkdir()
 (deploy / "tenants/templates").mkdir(parents=True)
+(deploy / "tenants/writer-leases/kebabdilhan").mkdir(parents=True)
 (deploy / "caddy-tenants").mkdir()
 shutil.copyfile(root / mode.TEMPLATE, deploy / mode.TEMPLATE)
 box = deploy / ".env"
