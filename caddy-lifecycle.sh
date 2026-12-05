@@ -104,11 +104,10 @@ update_tenant_caddy_route() (
   local check_live=${4:-} check_restored=${5:-}
   local route="caddy-tenants/$slug.caddy" restore=false reload_attempted=false
   [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{1,30}$ ]] || { echo 'ERROR: invalid Caddy tenant slug' >&2; return 1; }
-  if [[ -n "$check_live" || -n "$check_restored" ]]; then
-    if [[ -z "$check_live" || -z "$check_restored" ]] || ! declare -F "$check_live" "$check_restored" >/dev/null; then
-      echo 'ERROR: a verified Caddy handover requires both candidate and rollback readback functions' >&2
-      return 1
-    fi
+  if [[ -n "$check_live" || -n "$check_restored" ]] &&
+     { [[ -z "$check_live" || -z "$check_restored" ]] || ! declare -F "$check_live" "$check_restored" >/dev/null; }; then
+    echo 'ERROR: a verified Caddy handover requires both candidate and rollback readback functions' >&2
+    return 1
   fi
   require_clear_caddy_activation || return 1
   if [[ -L "$route" || ( -e "$route" && ! -f "$route" ) ]]; then
