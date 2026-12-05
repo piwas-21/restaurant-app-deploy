@@ -1,0 +1,152 @@
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+
+path = Path(__file__).resolve().parents[1] / "tenants" / "demo_frontend_handover.py"
+spec = importlib.util.spec_from_file_location("handover", path)
+handover = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(handover)
+
+
+class DemoAdapterTest(unittest.TestCase):
+    def test_asset_readback_budget_is_a_bounded_integer(self):
+        direct = "http://127.0.0.1:3000"
+        settings = {"assetReadbackSeconds": 40, "directFrontendBaseUrl": direct}
+        with patch.object(handover, "read_json", return_value=settings):
+            self.assertEqual(handover.readback_settings(), (40, direct))
+        for invalid in (0, 121, True, "40"):
+            with self.subTest(invalid=invalid), \
+                    patch.object(handover, "read_json", return_value=dict(settings, assetReadbackSeconds=invalid)), \
+                    self.assertRaises(ValueError):
+                handover.readback_settings()
+        for invalid in ("http://127.0.0.1", "https://127.0.0.1:3000", "http://other.example.test:3000",
+                        "http://account@127.0.0.1:3000", direct + "/path", direct + "?query", direct + "#fragment"):
+            with self.subTest(invalid=invalid), \
+                    patch.object(handover, "read_json", return_value=dict(settings, directFrontendBaseUrl=invalid)), \
+                    self.assertRaises(ValueError):
+                handover.readback_settings()
+
+    def test_interrupted_arm_does_not_publish_incomplete_rollback_state(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            state = root / ".demo-frontend-handover"
+            original = b"fixture prior route\n"
+            (root / "demo.caddy").write_bytes(original)
+            route = {"prior": "fixture identity"}, {"services": {}}
+            real_save = handover.save
+
+            def interrupted_save(path, payload):
+                real_save(path, payload)
+                if path.name == "slot.json":
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            with patch.object(handover, "STATE", state), patch.object(handover, "preflight", return_value=route):
+                child = os.fork()
+                if child == 0:
+                    with patch.object(handover, "save", side_effect=interrupted_save):
+                        handover.arm_candidate("digest", "revision", "demo.example.invalid")
+                    os._exit(2)
+                _, status = os.waitpid(child, 0)
+                self.assertTrue(os.WIFSIGNALED(status))
+                self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+                self.assertFalse(state.exists())
+                self.assertEqual((root / "demo.caddy").read_bytes(), original)
+                staging, = root.glob(".demo-frontend-unarmed-*")
+                self.assertEqual(handover.read_json(staging / "slot.json"), route[1])
+                real_sync = handover.sync_directory
+
+                def verify_sync(path):
+                    self.assertEqual(state.exists(), path == root)
+                    real_sync(path)
+
+                with patch.object(handover, "sync_directory", side_effect=verify_sync) as sync:
+                    handover.arm_candidate("digest", "revision", "demo.example.invalid")
+                self.assertEqual(sync.call_count, 2)
+                self.assertEqual(handover.read_json(state / "identity.json"), route[0])
+                self.assertEqual(handover.read_json(state / "slot.json"), route[1])
+                self.assertEqual((state / "prior.caddy").read_bytes(), original)
+
+    def test_project_uses_only_the_pinned_frontend_and_preserves_service_budget(self):
+        frontend = {
+            "image": handover.FRONTEND_REPO + ":tenant-demo", "pull_policy": "always",
+            "networks": {"rumi": None}, "depends_on": {"backend-demo": {}},
+            "environment": {"TENANT_FEATURES_REQUEST_TIMEOUT_MS": "3000"}, "restart": "unless-stopped",
+            "logging": {"driver": "json-file", "options": {"max-file": "3", "max-size": "10m"}},
+            "mem_limit": str(512 * 1024 * 1024), "cpus": 1, "command": None, "entrypoint": None,
+        }
+        source = {"name": "tenant-demo", "services": {"frontend-demo": frontend},
+                  "networks": {"rumi": {"name": "deploy_rumi", "external": True, "ipam": {}}}}
+        pinned = handover.FRONTEND_REPO + "@sha256:" + "1" * 64
+        with patch.object(handover, "demo_compose", side_effect=lambda *args: json.dumps(source)):
+            candidate = handover.slot_definition(pinned)["services"]
+            self.assertEqual(list(candidate), ["frontend-demo-b"])
+            slot = candidate["frontend-demo-b"]
+            self.assertEqual(slot["image"], pinned)
+            self.assertEqual(slot["logging"], frontend["logging"])
+            self.assertEqual(slot["pull_policy"], "never")
+            self.assertEqual(slot["cpus"], 1)
+            self.assertNotIn("depends_on", slot)
+            frontend["ports"] = ["3000:3000"]
+            with self.assertRaises(ValueError):
+                handover.slot_definition(pinned)
+            del frontend["ports"]
+
+        model = json.dumps(source)
+        decimal_cpu = model.replace('"cpus": 1', '"cpus": 1.0')
+        with patch.object(handover, "demo_compose", return_value=decimal_cpu):
+            candidate = handover.slot_definition(pinned)
+            self.assertEqual(candidate["services"]["frontend-demo-b"]["cpus"], 1)
+        excessive_cpu = model.replace('"cpus": 1', '"cpus": 1.00000000000000000001')
+        with patch.object(handover, "demo_compose", return_value=excessive_cpu), self.assertRaises(ValueError):
+            handover.slot_definition(pinned)
+
+        frontend["environment"]["TENANT_FEATURES_REQUEST_TIMEOUT_MS"] = "1９"
+        invalid_timeout = json.dumps(source)
+        with patch.object(handover, "demo_compose", return_value=invalid_timeout), self.assertRaises(ValueError):
+            handover.slot_definition(pinned)
+
+    def test_same_revision_or_noindex_does_not_replace_exact_demo_canonical(self):
+        robots = "User-Agent: *\nDisallow: /\n"
+        demo = '<link href="https://demo.example.invalid/fr/menu" rel="canonical"/>'
+        handover.verify_demo_bake("demo.example.invalid", demo, robots)
+        classic = demo.replace("demo.", "classic.")
+        with self.assertRaises(ValueError):
+            handover.verify_demo_bake("demo.example.invalid", classic, robots)
+        with self.assertRaises(ValueError):
+            handover.verify_demo_bake("demo.example.invalid", demo, robots + "Sitemap: injected\n")
+
+    def test_archive_cleanup_verifies_exact_paths_and_content(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            state = root / "state"
+            previous = "sha256:" + "1" * 64
+            archive = root / "frontend-assets" / previous.removeprefix("sha256:")
+            relative = "_next/static/chunks/asset-12345678.js"
+            entry = archive / relative
+            entry.parent.mkdir(parents=True)
+            entry.write_bytes(b"fixture")
+            state.mkdir()
+            handover.save(state / "identity.json", {"previousDigest": previous})
+            handover.save(state / "assets.json", {"previousDigest": previous, "files": [
+                {"path": "/" + relative, "bytes": 7, "sha256": hashlib.sha256(b"fixture").hexdigest()},
+            ]})
+            with patch.object(handover, "ROOT", root), patch.object(handover, "STATE", state):
+                extra = archive / "unknown"
+                extra.write_bytes(b"x")
+                with self.assertRaises(KeyError):
+                    handover.remove_archive()
+                self.assertTrue(entry.exists())
+                extra.unlink()
+                handover.remove_archive()
+                self.assertFalse(archive.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

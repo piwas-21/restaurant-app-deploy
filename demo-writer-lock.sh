@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Source from the deploy checkout. Order: existing deploy lock, Demo writer, Caddy.
 # The deploy checkout's tenants directory stays in place during static sync and teardown.
-acquire_demo_writer_lock() {
+lock_demo_writer() {
   local status=0
   if [[ ! -d tenants || -L tenants ]]; then
     echo 'ERROR: Demo writer lock requires the deploy tenants directory' >&2
@@ -22,6 +22,15 @@ acquire_demo_writer_lock() {
   if [[ ! -d tenants || -L tenants || ( -d /proc/self/fd && ! tenants -ef /proc/self/fd/7 ) ]]; then
     exec 7<&-
     echo 'ERROR: the Demo writer lock directory changed while acquiring it' >&2
+    return 1
+  fi
+}
+
+acquire_demo_writer_lock() {
+  lock_demo_writer || return "$?"
+  if [[ -e caddy-tenants/.demo-frontend-handover || -L caddy-tenants/.demo-frontend-handover ]]; then
+    exec 7<&-
+    echo 'ERROR: resolve the active Demo frontend handover before ordinary Demo writes' >&2
     return 1
   fi
 }
