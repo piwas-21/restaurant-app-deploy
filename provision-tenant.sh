@@ -37,6 +37,10 @@ if [[ "${2:-}" == "--runtime-branding-only" ]]; then
     # shellcheck source=demo-writer-lock.sh
     source ./demo-writer-lock.sh
     acquire_demo_writer_lock
+  elif [[ "$SLUG" == kebabdilhan || "$SLUG" == pidegrill-preview ]]; then
+    # shellcheck source=managed-tenant-writer-lock.sh
+    source ./managed-tenant-writer-lock.sh
+    acquire_managed_tenant_writer_lock "$SLUG"
   fi
   exec python3 ./tenants/render-runtime-branding.py "$SLUG" "${@:3}"
 fi
@@ -56,6 +60,10 @@ if [[ "$SLUG" == demo ]]; then
   # shellcheck source=demo-writer-lock.sh
   source ./demo-writer-lock.sh
   acquire_demo_writer_lock
+elif [[ "$SLUG" == kebabdilhan || "$SLUG" == pidegrill-preview ]]; then
+  # shellcheck source=managed-tenant-writer-lock.sh
+  source ./managed-tenant-writer-lock.sh
+  acquire_managed_tenant_writer_lock "$SLUG"
 fi
 # shellcheck source=tenant-feature-flags.sh
 source ./tenant-feature-flags.sh

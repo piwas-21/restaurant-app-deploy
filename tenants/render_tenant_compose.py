@@ -2,7 +2,7 @@
 """Render managed tenant Compose and allow guarded logging refreshes on staging."""
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import copy
 import fcntl
 import hashlib
@@ -367,19 +367,37 @@ def hold_demo_writer(deploy_dir):
         os.close(writer)
 
 
+@contextmanager
+def hold_compose_writer(deploy_dir, slug):
+    if slug == "demo":
+        with hold_demo_writer(deploy_dir) as require_current:
+            yield require_current
+        return
+    if slug not in (KEBAB_SLUG, "pidegrill-preview"):
+        yield None
+        return
+    from managed_writer_lease import WriterLeaseRefused, hold_managed_writer
+
+    try:
+        with hold_managed_writer(deploy_dir, slug) as require_current:
+            yield require_current
+    except WriterLeaseRefused as refused:
+        raise PlanRefused(str(refused)) from refused
+
+
 def regenerate(deploy_dir, directory, lock_path, rollback, digest):
     slug = directory.name
     tenant_name = COMPOSE_ONLY_TENANTS.get(slug)
     if tenant_name is None:
         raise PlanRefused("The Compose-only tenant is not allowlisted.")
     with (hold_deploy_lock(lock_path, directory.stat().st_uid) as require_current,
-          (hold_demo_writer(deploy_dir) if slug == "demo" else nullcontext()) as require_demo_writer):
+          hold_compose_writer(deploy_dir, slug) as require_writer):
         snapshot = sample(deploy_dir, directory, rollback)
         if snapshot != sample(deploy_dir, directory, rollback):
             raise PlanRefused("The tenant changed during the Compose-only plan.")
         require_current()
-        if require_demo_writer is not None:
-            require_demo_writer()
+        if require_writer is not None:
+            require_writer()
         expected, installed, identity, candidate, expected_model = snapshot
         if digest is None:
             print(f"{tenant_name} Compose {'rollback' if rollback else 'apply'} plan digest {expected}")

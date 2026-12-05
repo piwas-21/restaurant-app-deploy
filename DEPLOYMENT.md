@@ -818,31 +818,66 @@ URL is absent. Dynamic mode never falls back to them.
 Configure the three `SOFRA_BRAND_*` box `.env` values from `.env.example` before
 rolling either Sofra control-plane service. Release Sofra and apply its `TenantBranding`
 migration before activating tenant runtime reads. Release the matching backend/frontend, then sync this deploy release to both boxes.
-For main RUMI, recreate only the backend from the synced Compose file. For an existing
-managed tenant, use the canonical provisioning workflow's `--runtime-branding-only` mode.
-It generates the exact runtime mappings from the current template and verifies every
-unrelated Compose value is unchanged. It exits before normal credential/image, database,
-container and Caddy provisioning paths:
+For main RUMI, recreate only the backend from the synced Compose file. For other
+managed tenants, the provisioning workflow's `--runtime-branding-only` mode
+renders the exact runtime mappings from the template. It verifies all unrelated
+Compose values and exits before normal provisioning. Omit `--runtime-url` for
+production tenants to use the default branding API prefix.
+
+For staging Demo, run the combined operator command as the tenant owner with its
+file group. Supply the explicit HTTPS branding URL for the box's configured
+`SOFRA_STAGING_DOMAIN`. This command refuses alternate Compose files, selection
+overrides and ingress overlays. It takes the host deploy lock followed by the Demo
+writer lock before rendering. It compares the effective Compose model before and
+after rendering and accepts changes only to the backend runtime branding keys.
+Every changed file must retain its metadata and have an exact renderer backup
+before the backend can be recreated. The command keeps the pinned local image and
+waits for readiness. Readback verifies the expected Compose model, the original
+backend image and the original frontend container ID.
+
+Sync `tenants/demo-runtime-branding-timeouts.json` with the operator scripts.
+Its defaults are 30 seconds for the renderer, 180 seconds for the Compose health
+wait and 210 seconds for the outer Compose process deadline. Each must be an
+integer from 1 to 300 and the process deadline must exceed the health wait.
+The wrapper validates the file before rendering and uses the same values for
+any verified recovery attempt.
 
 ```bash
 cd /opt/rumi/deploy
-./provision-tenant.sh demo --runtime-branding-only \
+python3 tenants/apply_demo_runtime_branding.py \
   --runtime-url https://staging.sofrapiwas.com/api/public/tenant-branding
-# For production tenants, omit --runtime-url (production prefix is the default).
-# The patch backs up Compose/.env, changes only Partner__ runtime keys and the URL,
-# and refuses inactive/legacy/wrong-box tenants. It never modifies DBs, images,
-# modules, printers, Caddy, credentials, or legacy attribution values.
-cd /opt/rumi/tenants/demo
-docker compose up -d --no-deps --force-recreate --pull never backend-demo
 ```
+
+The renderer keeps the Compose and env backups when it changes those files.
+If Compose returns a confirmed recreation or health error after exactly one file
+changed, the command can restore that file atomically and attempt one backend
+restart using the original image. It verifies the captured backup identity, both
+currently installed files, the Compose selection, the effective model and the
+frontend ID before recovery. It also checks the previous effective model after
+restoring the file and before retrying. The apply command still reports failure
+after confirming recovery. If the recovery restart fails, the restored file stays
+in place for inspection.
+
+For a renderer failure, an uncertain Compose timeout, two changed files, or a
+refused recovery, enter a separate operator recovery window before retrying.
+Hold the host deploy lock first and the Demo writer lock second. Confirm the
+current frontend and the original backend image, the renderer backup suffix and
+which installed files changed. Restore only verified backups after checking
+for intervening writes. Compose and env are separate files and their two
+replacements cannot be published atomically together. If the exact previous
+configuration is uncertain, preserve the current files and backups for review
+before recreating anything. Restart only the pinned Demo backend and read back
+its identity and health before releasing the locks.
 
 Read back `/api/tenant/partner` and `/api/frontend/version` from every active tenant.
 Confirm the footer website/email in a browser, including a tenant linked to a published
 partner. With a staging fixture, verify publication updates an open page after a refresh,
 withdrawal and restaurant opt-out hide it, and an unknown slug yields no brand. Partner
 edits after this initial rollout require no registry PR, provisioning, rebuild or restart.
-Rollback by restoring the patch's Compose/.env backups and recreating only that backend;
-restore the previous backend image separately if needed.
+Rollback restores the renderer's Compose and env backups and recreates only that
+backend. For Demo, use a reserved host deploy and Demo writer window through
+recovery and readback. The apply command preserves the backups for that recovery.
+Restore the previous backend image separately if needed.
 
 The older registry `partner_name` / `partner_url` fields are still validated and copied by
 `provision-tenant.sh` for old images. They no longer publish new partner changes. Historical
@@ -1730,8 +1765,11 @@ trusted sticky parent and the ownership and identity of the regular, single-link
 lock file, opens the file read-only without following links and rechecks the
 same inode before publishing. For Demo, it then takes the Demo writer lock on
 the Deploy checkout's `tenants/` directory and rechecks that directory at
-publication. Pide & Grill Preview and Kebab Dilhan use the host deploy lock
-alone.
+publication. Pide & Grill Preview and Kebab Dilhan take their respective writer
+leases next. These locks use the tracked directories under `tenants/writer-leases/`
+in the Deploy checkout so a tenant purge cannot replace the lock inode. The
+lease requires real directories under the owned checkout and refuses symlinks,
+group-writable or world-writable components, and a replaced inode.
 
 Ordinary Demo provision, runtime branding, teardown and registry image refresh
 take the same writer lock. They refuse a competing writer before changing the
@@ -1742,6 +1780,16 @@ Caddy lifecycle lock when needed. Demo Compose-only takes both locks internally.
 The staging Frontend workflow directly runs Compose under the host deploy lock.
 Direct Compose and Python render calls outside these entry points remain outside
 the Demo writer lease.
+
+Ordinary Pide & Grill Preview and Kebab Dilhan provision, runtime branding,
+teardown and registry image refresh also take their own tenant lease before
+writing. A busy Pide or Kebab lease stops only that tenant's operation. For direct
+lifecycle commands, exit 75 means the selected tenant is busy. A refresh still
+reports an aggregate failure after processing the other matching tenants. These
+leases follow the same host deploy → tenant writer → Caddy order where those
+locks apply. Sync the tracked lease directories with their owning scripts before
+resuming the supported entry points. Raw Compose and direct renderer commands
+require a separate operator writer window.
 
 ```bash
 cd /opt/rumi/deploy

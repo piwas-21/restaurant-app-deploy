@@ -43,6 +43,7 @@ slug = sys.argv[3]
 label = {'demo': 'Demo', 'pidegrill-preview': 'Pide & Grill Preview'}[slug]
 app_services = (f"backend-{slug}", f"frontend-{slug}")
 services = (*app_services, f"redis-{slug}")
+sys.path.insert(0, str(root / "tenants"))
 spec = importlib.util.spec_from_file_location("provision_compose", root / "tenants/render_tenant_compose.py")
 mode = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mode)
@@ -52,6 +53,8 @@ project = fixture / slug
 project.mkdir()
 (deploy / "caddy-tenants").mkdir(parents=True)
 (deploy / "tenants/templates").mkdir(parents=True)
+if slug == "pidegrill-preview":
+    (deploy / "tenants/writer-leases/pidegrill-preview").mkdir(parents=True)
 shutil.copyfile(root / mode.TEMPLATE, deploy / mode.TEMPLATE)
 (deploy / ".env").write_text("BOX_ROLE=staging\n")
 registry = deploy / "tenants/registry.yml"
