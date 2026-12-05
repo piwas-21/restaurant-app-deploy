@@ -43,7 +43,15 @@ class DemoAdapterTest(unittest.TestCase):
                 self.assertEqual((root / "demo.caddy").read_bytes(), original)
                 staging, = root.glob(".demo-frontend-unarmed-*")
                 self.assertEqual(handover.read_json(staging / "slot.json"), route[1])
-                handover.arm_candidate("digest", "revision", "demo.example.invalid")
+                real_sync = handover.sync_directory
+
+                def verify_sync(path):
+                    self.assertEqual(state.exists(), path == root)
+                    real_sync(path)
+
+                with patch.object(handover, "sync_directory", side_effect=verify_sync) as sync:
+                    handover.arm_candidate("digest", "revision", "demo.example.invalid")
+                self.assertEqual(sync.call_count, 2)
                 self.assertEqual(handover.read_json(state / "identity.json"), route[0])
                 self.assertEqual(handover.read_json(state / "slot.json"), route[1])
                 self.assertEqual((state / "prior.caddy").read_bytes(), original)

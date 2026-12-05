@@ -81,6 +81,14 @@ def trusted_directory(path):
     require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022)
 
 
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def inspect_image(ref):
     image, = json.loads(docker("image", "inspect", ref))
     require(DIGEST.fullmatch(image["Id"]))
@@ -207,14 +215,11 @@ def arm_candidate(digest, revision, host):
         shutil.copy2(route, prior)
         with prior.open("rb") as file:
             os.fsync(file.fileno())
-        directory = os.open(staged, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(staged)
         require(not STATE.exists() and not STATE.is_symlink())
         # Publish one complete rollback record before any attempt to start a slot.
         staged.rename(STATE)
+        sync_directory(STATE.parent)
 
 
 def prepare_candidate():
