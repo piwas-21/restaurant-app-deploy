@@ -2026,11 +2026,31 @@ and an internal Compose network. Preload the native `postgres:16`,
 checks the release archive for either Linux ARM64 or x64. The configuration
 scan runs without Actions cache storage when a dedicated runner is selected.
 
-Run the workflow on the PR head and verify all five checks and the separate
-Sonar analysis before running the normal merge gate. Keep the runner available
-for any subsequent release checks. Remove the selector and retire the guest
-after the CI window. Box sync, tenant provisioning, and scheduled checks keep
-their own workflows and credentials.
+Record a UTC cutoff before opening or reopening a PR. Before registering a
+runner, read the exact `ci.yml` run and attempt from the authenticated Actions
+API. Require a run created after the cutoff with the expected event, PR,
+head and base. GitHub can associate a historical run with a newer PR on the
+same head and base, so the PR number and head alone are insufficient. Retain the
+selected run ID and attempt for subsequent checks.
+
+For a PR, record the current synthetic merge SHA only after checking that its
+parents and tree match the reviewed head, base and candidate. The workflow run's
+`head_sha` identifies the PR head and cannot confirm the runner's checkout SHA.
+If the checkout changes or the API evidence is ambiguous, review the new
+candidate and locate its fresh event before retrying.
+
+Install [the job-start guard](.github/scripts/private-ci-require-job.sh) from
+the released source in the disposable guest before registering the runner.
+Set `ACTIONS_RUNNER_HOOK_JOB_STARTED` to the installed script's absolute path.
+Write the operator-verified run ID, attempt, event and checkout SHA as four
+space-delimited fields in `/etc/deploy-ci/job-receipt`, owned by the guest
+administrator and read-only to the runner user. The guard checks the assigned
+job before checkout and identifies mismatched fields without printing values.
+
+Verify all five checks and the separate Sonar analysis before running the normal
+merge gate. Keep the runner available for any subsequent release checks. Remove
+the selector and retire the guest after the CI window. Box sync, tenant
+provisioning, and scheduled checks keep their own workflows and credentials.
 
 ## Emergency manual deploy (CI/SSH-from-Actions unavailable)
 
@@ -2223,8 +2243,10 @@ python3 /opt/rumi/deploy/check-actions-freshness.py \
   --api-origin https://api.github.com < /opt/rumi/.deploy-actions-read-token
 ```
 
-A fresh result requires the expected probe job to have executed and passed
-in the last eight days. `MISSED` means a recent scheduled run completed with
+A fresh result requires the expected probe job and its verification steps to
+have completed successfully within the last eight days. The checker reads jobs
+from the specific run attempt and treats missing, incomplete or mismatched
+job evidence as unavailable. `MISSED` means a recent scheduled run completed with
 no runner steps. Check that run's annotations for billing or queue errors.
 `FAILED` means runner steps executed and the workflow ended unsuccessfully.
 `STALE` means there is no completed run within the window, and `UNAVAILABLE`
