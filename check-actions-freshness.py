@@ -15,8 +15,25 @@ REPOSITORY = "piwas-21/restaurant-app-deploy"
 GITHUB_API_HOST = "api.github.com"
 GITHUB_WEB_HOST = "github.com"
 WORKFLOWS = {
-    "provisioning-smoke.yml": "provision, verify, destroy",
-    "token-check.yml": "are both funnel tokens still valid",
+    "provisioning-smoke.yml": (
+        "provision, verify, destroy",
+        (
+            "Lease and provision the disposable fixture",
+            "Verify the running frontend image revision",
+            "Verify the tenant over the public internet",
+            "Verify the registry reached the container (email languages)",
+            "Destroy the leased fixture and verify absence",
+        ),
+    ),
+    "token-check.yml": (
+        "are both funnel tokens still valid",
+        (
+            "PROVISION_GITHUB_TOKEN (on the box, where it lives)",
+            "FRONTEND_DISPATCH_TOKEN (an Actions secret, so checked here)",
+            # The probe steps record their exit codes. The report enforces them.
+            "Report — and say what was NOT proven",
+        ),
+    ),
 }
 # Weekly schedules with one day of slack for queueing.
 MAX_AGE = timedelta(days=8)
@@ -58,7 +75,30 @@ def executed(job):
                for step in job["steps"])
 
 
-def check_workflow(get, workflow, probe_job, now):
+def successful_probe(jobs, probe_job, probe_steps):
+    matching = [job for job in jobs if job["name"] == probe_job]
+    if len(matching) != 1 or matching[0]["conclusion"] != "success":
+        return False
+    steps = matching[0]["steps"]
+    for name in probe_steps:
+        matches = [step for step in steps if step.get("name") == name]
+        if len(matches) != 1 or (matches[0].get("status"), matches[0].get("conclusion")) != ("completed", "success"):
+            return False
+    return True
+
+
+def attempt_jobs(get, run_id, attempt, url):
+    evidence = get(f"/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    jobs = evidence["jobs"]
+    if not isinstance(jobs, list) or not jobs or evidence["total_count"] != len(jobs):
+        raise ValueError(f"incomplete job evidence for the completed run ({url})")
+    if any((job["run_id"], job["run_attempt"], job["status"]) != (run_id, attempt, "completed")
+           for job in jobs):
+        raise ValueError(f"unexpected job identity or status for the completed run ({url})")
+    return jobs
+
+
+def check_workflow(get, workflow, probe_job, probe_steps, now):
     runs = get(f"/actions/workflows/{workflow}/runs?event=schedule&per_page=10")["workflow_runs"]
     if not isinstance(runs, list) or any(run["event"] != "schedule" for run in runs):
         raise ValueError("unexpected scheduled run list")
@@ -69,22 +109,21 @@ def check_workflow(get, workflow, probe_job, now):
     age = now - checked_at(run)
     if age < timedelta(0):
         raise ValueError("run creation time is in the future")
-    run_id = int(run["id"])
-    url = urlunsplit(("https", GITHUB_WEB_HOST, f"/{REPOSITORY}/actions/runs/{run_id}", "", ""))
+    run_id, attempt = run["id"], run["run_attempt"]
+    if any(type(value) is not int or value < 1 for value in (run_id, attempt)):
+        raise ValueError("invalid run or attempt number")
+    url = urlunsplit(("https", GITHUB_WEB_HOST, f"/{REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}", "", ""))
     if age > MAX_AGE:
         return "stale", f"last completed scheduled run was {age.days} days ago ({url})"
 
-    jobs = get(f"/actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
-    if not isinstance(jobs, list) or not jobs:
-        raise ValueError(f"no job evidence for the completed run ({url})")
+    jobs = attempt_jobs(get, run_id, attempt, url)
     if run["conclusion"] != "success":
         if any(executed(job) for job in jobs):
             return "failed", f"at least one runner step executed (conclusion {run['conclusion']}, {url})"
         return "missed", f"no runner steps executed (conclusion {run['conclusion']}, {url})"
 
-    if not any(job["name"] == probe_job and job["conclusion"] == "success" and executed(job)
-               for job in jobs):
-        raise ValueError(f"successful run lacks evidence from the expected job ({url})")
+    if not successful_probe(jobs, probe_job, probe_steps):
+        raise ValueError(f"successful run lacks the expected verification steps ({url})")
     return "fresh", f"scheduled probe ran successfully on {checked_at(run).isoformat()} ({url})"
 
 
@@ -116,9 +155,9 @@ def main():
     get = api_client(args.api_origin, token)
     now = datetime.now(timezone.utc)
     exit_code = 0
-    for workflow, probe in WORKFLOWS.items():
+    for workflow, (probe_job, probe_steps) in WORKFLOWS.items():
         try:
-            status, details = check_workflow(get, workflow, probe, now)
+            status, details = check_workflow(get, workflow, probe_job, probe_steps, now)
         except (URLError, TimeoutError, ValueError, KeyError, TypeError) as error:
             status, details = "unavailable", f"could not validate GitHub data ({type(error).__name__})"
         print(f"{status.upper():11s} {workflow} {details}")
