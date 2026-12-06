@@ -24,10 +24,34 @@ Choose these exact file lists in the staging host's local environments only when
 ## Rehearse in this order
 
 1. Save the Demo peer and staging edge file lists. Target only `backend-demo` from the Demo directory and use `recreate-caddy.sh` for Caddy. Keep the strict setting absent. Use the original local pinned images and leave service dependencies running. Read back the internal network, exact Caddy peer, backend alias and default routes. Confirm the old Demo route and legacy staging routes still serve normally.
-2. With both peers attached, change only the Demo site's API upstream from `backend-demo:8080` to `sofra-ingress-demo-backend:8080`. Use the normal guarded tenant-fragment update and retain the prior bytes. Keep `/api/frontend/version`, uploads, site guards, aliases and SSE's `flush_interval -1` as generated. Compose registers a service name on each attached network, so use the dedicated alias to select the private endpoint. Prove that resolution and the reserved Caddy source address before enabling strict mode. Test through the real canonical host with ordinary read-only traffic. Keep the existing direct Docker health check functional.
+2. With both peers attached and strict mode still off, use the guarded API-route command below. It changes only the Demo API upstream to `sofra-ingress-demo-backend:8080` while keeping the installed frontend selector and asset handling. Test through the real canonical host with ordinary read-only traffic. Confirm the direct Docker health check before enabling strict mode.
 3. Save the Demo strict file list. Confirm the rendered environment supplies the exact reserved address and the old bridge remains attached, then recreate only the Demo backend with the approved backend digest. Confirm the public route preserves the client IP and HTTPS scheme and the direct health route still works. Use the existing disposable fixture for metadata refusal tests. Verify the staging Classic route and any affected Craft/managed route still behave normally within the approved rehearsal scope. A one-tenant result does not establish fleet readiness.
 
-Rollback begins by restoring the saved Demo peer file list and recreating only its backend while Caddy still uses the dedicated alias. Restore the exact previous Demo Caddy fragment and reload under the same route gate. Read back the original route and ordinary health, then remove the saved Compose selections and recreate the two affected services from their original manifests and images. Remove only the verified empty canary bridge. Keep the saved original fragment and all bridge attachments available until strict is disabled and the original route is verified.
+Rollback begins by restoring the saved Demo peer file list and recreating only its backend while Caddy still uses the dedicated alias. Use the guarded API-route command with the `default` target. Read back the original route and ordinary health, then remove the saved Compose selections and recreate the two affected services from their original manifests and images. Remove only the verified empty canary bridge. Keep the saved original fragment and all bridge attachments available until strict is disabled and the original route is verified.
+
+## Switch the API upstream with the frontend selector installed
+
+Run the plan and use its digest during the reserved staging window. Substitute
+`default` for `peer` in both commands when rolling back the API route. The
+backend must already be in the peer-only phase in both directions. Finish any
+frontend handover first because it pins the incumbent backend container.
+
+```bash
+cd /opt/rumi/deploy
+./switch-demo-ingress-route.sh --plan peer
+./switch-demo-ingress-route.sh --apply peer <plan-digest>
+```
+
+The command takes the deploy, Demo writer and Caddy locks in order. It checks
+the expected selector bytes, pinned running app identities, the joined private
+bridge and the reserved Caddy address. From Caddy's network namespace it checks
+that the dedicated alias resolves only to the backend's private peer and that
+the route uses the reserved Caddy source. It uses both the mounted and on-disk
+Caddy bases to validate the candidate, then reloads and verifies what serves.
+A failed readback restores the exact earlier fragment and checks it is serving
+again. The command does not change the Compose selections or restart containers.
+Keep the staging frontend handover paused until the ingress rehearsal returns
+to the default phase.
 
 The saved phases retain the canary through routine deployments until the selections are removed.
 The [Demo HSTS route-only command](../../DEPLOYMENT.md#refresh-only-the-managed-demo-caddy-route)

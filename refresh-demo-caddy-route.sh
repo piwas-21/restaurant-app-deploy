@@ -60,7 +60,7 @@ PY
 
 # Inspect both effective inputs without returning protected values to Bash.
 read_caddy_runtime() {
-  python3 - <<'PY_RUNTIME'
+  python3 - "${1:-default}" <<'PY_RUNTIME'
 import hashlib
 import json
 from pathlib import Path
@@ -97,7 +97,8 @@ def read_runtime():
         "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"
     ]:
         raise ValueError
-    if "sofra_ingress_demo" in container["NetworkSettings"]["Networks"]:
+    expects_peer = sys.argv[1] == "peer"
+    if ("sofra_ingress_demo" in container["NetworkSettings"]["Networks"]) != expects_peer:
         raise ValueError
     verify_mounts(service, container)
     expected_env = service["environment"]
@@ -142,8 +143,8 @@ PY_RUNTIME
 }
 
 canonical_demo_route() {
-  local output=$1
-  render_tenant_caddy_route "$output" demo "$demo_domain" active backend-demo
+  local output=$1 upstream=${2:-backend-demo}
+  render_tenant_caddy_route "$output" demo "$demo_domain" active "$upstream"
 }
 
 without_demo_hsts() {
@@ -272,8 +273,9 @@ verify_demo_shadow() {
 }
 
 validate_demo_shadow_and_snapshot() {
-  local pending=$1 current_snapshot current_runtime current_domain cold_alias
-  current_runtime=$(read_caddy_runtime) || return 1
+  local pending=$1 phase=${2:-default} current_snapshot current_runtime current_domain cold_alias
+  [[ "$phase" == default || "$phase" == peer ]] || return 1
+  current_runtime=$(read_caddy_runtime "$phase") || return 1
   [[ "$current_runtime" == "$runtime_fingerprint" ]] || return 1
   cold_alias=${current_runtime#*$'\t'}
   local shadow_import="/etc/caddy/tenants/${pending##*/}/routes/*.caddy"
@@ -285,11 +287,13 @@ validate_demo_shadow_and_snapshot() {
     END { if (matched != 1) exit 1 }
   ' "$cold_base" | caddy_exec env CADDY_ADMIN=localhost:2019 "STAGING_APP_ALIAS=$cold_alias" \
     caddy validate --config - --adapter caddyfile || return 1
-  current_runtime=$(read_caddy_runtime) || return 1
+  current_runtime=$(read_caddy_runtime "$phase") || return 1
   current_snapshot=$(read_route_snapshot "$current_runtime") || return 1
   current_domain=$(read_demo_domain 2>/dev/null) || return 1
   [[ "$current_snapshot" == "$snapshot" && "$current_domain" == "$demo_domain" ]] || return 1
-  require_default_demo_ingress || return 1
+  if [[ "$phase" == default ]]; then
+    require_default_demo_ingress || return 1
+  fi
   verify_demo_shadow "$pending"
 }
 

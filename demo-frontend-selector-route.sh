@@ -3,8 +3,12 @@
 readonly demo_selector_template=tenants/templates/demo-frontend-selector.caddy.inc
 
 render_demo_selector_route() {
-  local output=$1
-  canonical_demo_route /dev/stdout | awk -v fragment="$demo_selector_template" '
+  local output=$1 upstream=${2:-backend-demo}
+  case "$upstream" in
+    backend-demo|sofra-ingress-demo-backend) ;;
+    *) return 1 ;;
+  esac
+  canonical_demo_route /dev/stdout "$upstream" | awk -v fragment="$demo_selector_template" '
     $0 == "\thandle /api/frontend/version {" { version = 1 }
     $0 == "\t\treverse_proxy frontend-demo:3000" && version {
       print "\t\treverse_proxy @demoCandidate frontend-demo-b:3000"

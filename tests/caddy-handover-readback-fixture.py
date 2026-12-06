@@ -21,7 +21,7 @@ ASSETS = {
     "candidate": "/_next/static/chunks/candidate-0123456789abcdef.js",
 }
 BODY = {"previous": b"previous immutable bytes", "candidate": b"candidate immutable bytes"}
-REVISION = {"previous": b"1" * 40, "candidate": b"2" * 40, "backend": b"3" * 40}
+REVISION = {"previous": b"1" * 40, "candidate": b"2" * 40, "backend": b"3" * 40, "backend-peer": b"4" * 40}
 
 TRANSACTION = r'''
 set -euo pipefail
@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         role = self.server.role
-        responses = {BACKEND: REVISION[role]} if role == "backend" else {
+        responses = {BACKEND: REVISION[role]} if role in {"backend", "backend-peer"} else {
             "/health": b"ready",
             FRONTEND: REVISION[role],
             ASSETS[role]: BODY[role],
@@ -122,14 +122,14 @@ def expect(port, path, status, body=None, host=HOST):
     return cache_control
 
 
-def readback(port, role, scope):
+def readback(port, role, scope, backend_role="backend"):
     host = HOST if scope == "edge" else "direct.fixture.test"
     expect(port, "/health", 200, b"ready", host=host)
     expect(port, FRONTEND, 200, REVISION[role], host=host)
     expect(port, ASSETS[role], 200, BODY[role], host=host)
     expect(port, "/_next/static/chunks/missing-0000000000000000.js", 404, host=host)
     if scope == "edge":
-        expect(port, BACKEND, 200, REVISION["backend"])
+        expect(port, BACKEND, 200, REVISION[backend_role])
         expect(port, "/api/backend/missing", 404)
         if role == "candidate":
             policy = expect(port, ASSETS["previous"], 200, BODY["previous"])
@@ -274,7 +274,9 @@ import caddy-tenants/*.caddy
 def run_selector_fixture(root, caddy):
     with ExitStack() as stack:
         scratch = Path(stack.enter_context(TemporaryDirectory(prefix="caddy-selector-", dir="/tmp"))).resolve()
-        prior, candidate, backend = [FixtureUpstream(stack, role) for role in ("previous", "candidate", "backend")]
+        prior, candidate, backend, peer = [
+            FixtureUpstream(stack, role) for role in ("previous", "candidate", "backend", "backend-peer")
+        ]
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             edge = listener.getsockname()[1]
@@ -294,23 +296,33 @@ def run_selector_fixture(root, caddy):
         render = """
 source ./tenant-caddy-route.sh
 source ./demo-frontend-selector-route.sh
-canonical_demo_route() { render_tenant_caddy_route "$1" demo "$TEST_ADDRESS" active backend-demo; }
-render_demo_selector_route /dev/stdout
+canonical_demo_route() { render_tenant_caddy_route "$1" demo "$TEST_ADDRESS" active "$2"; }
+render_demo_selector_route /dev/stdout "$TEST_UPSTREAM"
 """
         host = f"http://{HOST}:{edge}"
-        result = subprocess.run(["bash", "-euo", "pipefail", "-c", render], cwd=root,
-                                env=dict(os.environ, TEST_ADDRESS=host), capture_output=True,
-                                text=True, timeout=5, check=True)
-        route = result.stdout.replace(f"{host} {{", f"{host} {{\n    bind 127.0.0.1", 1)
-        bindings = {"frontend-demo:3000": f"127.0.0.1:{prior.server_port}",
-                    "frontend-demo-b:3000": f"127.0.0.1:{candidate.server_port}",
-                    "backend-demo:8080": f"127.0.0.1:{backend.server_port}",
-                    "/srv/tenants/demo/frontend-assets/selector": str(selector),
-                    "/etc/caddy/tenants/.demo-frontend-handover": str(state)}
-        for placeholder, value in bindings.items():
-            assert placeholder in route, placeholder
-            route = route.replace(placeholder, value)
-        (scratch / "Caddyfile").write_text(f"{{\n admin unix/{endpoint}\n auto_https off\n persist_config off\n}}\n{route}")
+        upstreams = {"backend-demo": backend, "sofra-ingress-demo-backend": peer}
+        routes = {}
+        for upstream, server in upstreams.items():
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", render], cwd=root,
+                                    env=dict(os.environ, TEST_ADDRESS=host, TEST_UPSTREAM=upstream),
+                                    capture_output=True, text=True, timeout=5, check=True)
+            route = result.stdout.replace(f"{host} {{", f"{host} {{\n    bind 127.0.0.1", 1)
+            bindings = {"frontend-demo:3000": f"127.0.0.1:{prior.server_port}",
+                        "frontend-demo-b:3000": f"127.0.0.1:{candidate.server_port}",
+                        f"{upstream}:8080": f"127.0.0.1:{server.server_port}",
+                        "/srv/tenants/demo/frontend-assets/selector": str(selector),
+                        "/etc/caddy/tenants/.demo-frontend-handover": str(state)}
+            for placeholder, value in bindings.items():
+                assert placeholder in route, placeholder
+                route = route.replace(placeholder, value)
+            routes[upstream] = route
+        assert routes["backend-demo"].replace(f"127.0.0.1:{backend.server_port}",
+                                              f"127.0.0.1:{peer.server_port}", 1) == routes["sofra-ingress-demo-backend"]
+        sibling = "sibling.fixture.test"
+        base = (f"{{\n admin unix/{endpoint}\n auto_https off\n persist_config off\n}}\n"
+                f"http://{sibling}:{edge} {{\n bind 127.0.0.1\n respond sibling\n}}\n")
+        config = scratch / "Caddyfile"
+        config.write_text(base + routes["backend-demo"])
         log = scratch / "caddy.log"
         with log.open("w", encoding="utf-8") as output:
             process = subprocess.Popen([caddy, "run", "--config", "Caddyfile", "--adapter", "caddyfile"], cwd=scratch,
@@ -328,6 +340,13 @@ render_demo_selector_route /dev/stdout
             (state / "selected").unlink()
             readback(edge, "previous", "edge")
         (state / "selected").write_text("candidate\n")
+        for upstream, role in (("sofra-ingress-demo-backend", "backend-peer"), ("backend-demo", "backend")):
+            config.write_text(base + routes[upstream])
+            subprocess.run([caddy, "reload", "--address", f"unix/{endpoint}", "--config", config,
+                            "--adapter", "caddyfile"], check=True, capture_output=True, timeout=8)
+            readback(edge, "candidate", "edge", backend_role=role)
+            expect(edge, "/", 200, b"sibling", host=sibling)
+            assert (state / "selected").read_text() == "candidate\n"
         for bucket in (now, now + 1):
             (selector / f"b-{bucket}").unlink()
         expect(edge, FRONTEND, 200, REVISION["candidate"])

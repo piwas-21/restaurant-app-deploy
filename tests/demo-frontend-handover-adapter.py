@@ -1,4 +1,5 @@
 import hashlib
+from copy import deepcopy
 import importlib.util
 import json
 import os
@@ -16,6 +17,88 @@ spec.loader.exec_module(handover)
 
 
 class DemoAdapterTest(unittest.TestCase):
+    def test_ingress_route_switch_requires_the_exact_peer_only_compose_phase(self):
+        overlay = Path.cwd() / "tenants/ingress-canary-demo/backend-peer.yml"
+        selection = f"COMPOSE_FILE=docker-compose.yml:{overlay}"
+        model = {
+            "name": "tenant-demo",
+            "networks": {"demo_ingress": {"name": handover.INGRESS_NETWORK, "external": True}},
+            "services": {"backend-demo": {
+                "networks": {"rumi": {}, "demo_ingress": {"aliases": [handover.INGRESS_ALIAS]}},
+                "environment": {},
+            }},
+        }
+        with patch.object(handover, "demo_compose", side_effect=[selection.encode(), json.dumps(model)]):
+            handover.require_peer_only_selection()
+        with patch.object(handover, "demo_compose", return_value=(selection + ":backend-strict.yml").encode()):
+            with self.assertRaises(ValueError):
+                handover.require_peer_only_selection()
+        service = model["services"]["backend-demo"]
+        service["environment"][handover.TRUSTED_INGRESS_SETTING] = "192.0.2.23"
+        with patch.object(handover, "demo_compose", side_effect=[selection.encode(), json.dumps(model)]):
+            with self.assertRaises(ValueError):
+                handover.require_peer_only_selection()
+
+    def test_ingress_switch_rejects_runtime_peer_drift(self):
+        caddy_id = "1" * 64
+        backend_id = "2" * 64
+        network_id = "3" * 64
+        caddy_ip = "192.0.2.23"
+        backend_ip = "192.0.2.25"
+        network = {"Name": handover.INGRESS_NETWORK, "Id": network_id, "Containers": {caddy_id: {}, backend_id: {}},
+                   "Internal": True, "Driver": "bridge", "EnableIPv6": False}
+        edge = {"Id": caddy_id, "State": {"Running": True}, "NetworkSettings": {"Networks": {
+            handover.NETWORK: {},
+            handover.INGRESS_NETWORK: {"NetworkID": network_id, "IPAddress": caddy_ip},
+        }}}
+        backend = {"Config": {"Env": []}, "HostConfig": {"PortBindings": {}}, "NetworkSettings": {"Networks": {
+            handover.NETWORK: {},
+            handover.INGRESS_NETWORK: {
+                "NetworkID": network_id, "IPAddress": backend_ip, "Aliases": [handover.INGRESS_ALIAS],
+            },
+        }}}
+
+        def verify(edge_fixture, backend_fixture, network_fixture, address=caddy_ip):
+            with patch.object(handover, "docker", side_effect=[caddy_id.encode(), json.dumps([network_fixture])]), \
+                    patch.object(handover, "inspect_container", side_effect=[edge_fixture, backend_fixture]):
+                return handover.ingress_peer_attachment(backend_id, address)
+
+        self.assertEqual(verify(edge, backend, network), (caddy_id, network_id, caddy_ip, backend_ip))
+        with self.assertRaises(ValueError):
+            verify(edge, backend, network, address="192.0.2.24")
+        foreign_member = deepcopy(network)
+        foreign_member["Containers"]["4" * 64] = {}
+        with self.assertRaises(ValueError):
+            verify(edge, backend, foreign_member)
+        strict_backend = deepcopy(backend)
+        strict_backend["Config"]["Env"] = [f"{handover.TRUSTED_INGRESS_SETTING}={caddy_ip}"]
+        with self.assertRaises(ValueError):
+            verify(edge, strict_backend, network)
+
+    def test_ingress_alias_requires_single_peer_address_and_reserved_source(self):
+        source = "192.0.2.23"
+        peer = "192.0.2.25"
+        another = "192.0.2.26"
+        hosts = f"{peer} STREAM peer\n{peer} DGRAM peer\n".encode()
+        route = f"{peer} dev eth1 src {source}\n".encode()
+        with patch.object(handover, "caddy_command", side_effect=[hosts, route]) as command:
+            handover.require_ingress_peer_route(source, peer)
+            self.assertEqual(command.call_args_list[0].args, ("getent", "ahosts", handover.INGRESS_ALIAS))
+            self.assertEqual(command.call_args_list[1].args, ("ip", "-4", "route", "get", peer))
+        for invalid_hosts in (b"", f"{another} STREAM peer\n".encode(),
+                              hosts + f"{another} STREAM peer\n".encode(), hosts + b"::1 STREAM peer\n"):
+            with self.subTest(hosts=invalid_hosts), \
+                    patch.object(handover, "caddy_command", return_value=invalid_hosts) as command:
+                with self.assertRaises(ValueError):
+                    handover.require_ingress_peer_route(source, peer)
+                command.assert_called_once()
+        for invalid_route in (f"{peer} dev eth0 src {another}", f"{peer} via {another} dev eth1 src {source}",
+                              f"{another} dev eth1 src {source}", f"{peer} dev eth1"):
+            with self.subTest(route=invalid_route), \
+                    patch.object(handover, "caddy_command", side_effect=[hosts, invalid_route.encode()]):
+                with self.assertRaises(ValueError):
+                    handover.require_ingress_peer_route(source, peer)
+
     def test_asset_readback_budget_is_a_bounded_integer(self):
         direct = "http://127.0.0.1:3000"
         settings = {"assetReadbackSeconds": 40, "directFrontendBaseUrl": direct}

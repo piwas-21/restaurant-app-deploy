@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 import fcntl
 import hashlib
 from html.parser import HTMLParser
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,9 @@ FRONTEND_REPO = "ghcr.io/piwas-21/restaurant-app-frontend"
 PROJECT = "demo-frontend-handover"
 SLOT = "frontend-demo-b"
 NETWORK = "deploy_rumi"
+INGRESS_NETWORK = "sofra_ingress_demo"
+INGRESS_ALIAS = "sofra-ingress-demo-backend"
+TRUSTED_INGRESS_SETTING = "ForwardedHeaders__TrustedIngressIp"
 MENU_PATH = "/fr/menu"
 BACKEND_VERSION = "/api/version"
 SHA256_PREFIX = "sha256:"
@@ -151,13 +155,17 @@ def verify_loaded_route():
     require(expected == caddy_admin("/config/"))
 
 
-def print_verified_incumbent(host):
-    identities = demo_identities()
+def verify_incumbent_routes(host, identities):
     request(host, BACKEND_VERSION, identities["backend"]["revision"])
     _, payload = fetch(host, "/api/frontend/version")
     versions = json.loads(payload)
     require(revision_matches(identities["frontend"]["revision"], versions["frontend"]["commit"]))
     require(revision_matches(identities["backend"]["revision"], versions["backend"]["commit"]))
+
+
+def print_verified_incumbent(host):
+    identities = demo_identities()
+    verify_incumbent_routes(host, identities)
     require(demo_identities() == identities)
     print(hashlib.sha256(json.dumps(identities, sort_keys=True).encode()).hexdigest())
 
@@ -215,23 +223,95 @@ def single_container(compose, service):
     return compose("ps", "--status", "running", "-q", service).decode().strip()
 
 
-def running_identity(container_id, project, service):
+def running_identity(container_id, project, service, *, ingress=False):
     container = inspect_container(container_id)
     labels = container["Config"]["Labels"]
     networks = container["NetworkSettings"]["Networks"]
     require(container["State"]["Running"] and labels.get("com.docker.compose.project") == project)
-    require(labels.get("com.docker.compose.service") == service and set(networks) == {NETWORK})
+    expected_networks = {NETWORK, INGRESS_NETWORK} if ingress else {NETWORK}
+    require(labels.get("com.docker.compose.service") == service and set(networks) == expected_networks)
     require(service in (networks[NETWORK].get("Aliases") or []))
     image = inspect_image(container["Image"])
     return {"id": container_id, "image": image["image"], "revision": image["revision"],
             "started": container["State"]["StartedAt"]}
 
 
-def demo_identities():
+def demo_identities(*, ingress=False):
     return {
-        role: running_identity(single_container(demo_compose, f"{role}-demo"), "tenant-demo", f"{role}-demo")
+        role: running_identity(single_container(demo_compose, f"{role}-demo"), "tenant-demo", f"{role}-demo",
+                               ingress=ingress and role == "backend")
         for role in ("frontend", "backend")
     }
+
+
+def require_peer_only_selection():
+    overlay = Path.cwd() / "tenants/ingress-canary-demo/backend-peer.yml"
+    expected = f"COMPOSE_FILE=docker-compose.yml:{overlay}"
+    environment = demo_compose("config", "--environment").decode().splitlines()
+    require([entry for entry in environment if entry.startswith("COMPOSE_FILE=")] == [expected])
+    model = json.loads(demo_compose("config", "--format", "json", "backend-demo"))
+    service = model["services"]["backend-demo"]
+    require(model["name"] == "tenant-demo" and not service.get("ports"))
+    require(set(service["networks"]) == {"rumi", "demo_ingress"})
+    require(INGRESS_ALIAS in service["networks"]["demo_ingress"]["aliases"])
+    network = model["networks"]["demo_ingress"]
+    require(network["name"] == INGRESS_NETWORK and network["external"] is True)
+    require(TRUSTED_INGRESS_SETTING not in service["environment"])
+
+
+def ingress_peer_attachment(backend_id, caddy_ip):
+    edge_id = docker("compose", "-f", "docker-compose.prod.yml", "ps", "--status", "running", "-q", "caddy")
+    edge = inspect_container(edge_id.decode().strip())
+    backend = inspect_container(backend_id)
+    network, = json.loads(docker("network", "inspect", INGRESS_NETWORK))
+    require(network["Name"] == INGRESS_NETWORK and network["Driver"] == "bridge"
+            and network["Internal"] is True and network["EnableIPv6"] is False)
+    require(set(network["Containers"]) == {edge["Id"], backend_id})
+    edge_networks = edge["NetworkSettings"]["Networks"]
+    backend_networks = backend["NetworkSettings"]["Networks"]
+    require(edge["State"]["Running"] and set(edge_networks) == {NETWORK, INGRESS_NETWORK})
+    edge_peer, backend_peer = edge_networks[INGRESS_NETWORK], backend_networks[INGRESS_NETWORK]
+    require(edge_peer["NetworkID"] == backend_peer["NetworkID"] == network["Id"])
+    require(IPv4Address(edge_peer["IPAddress"]) == IPv4Address(caddy_ip))
+    require(INGRESS_ALIAS in backend_peer["Aliases"] and not backend["HostConfig"]["PortBindings"])
+    require(not any(entry.partition("=")[0] == TRUSTED_INGRESS_SETTING for entry in backend["Config"]["Env"]))
+    return edge["Id"], network["Id"], edge_peer["IPAddress"], backend_peer["IPAddress"]
+
+
+def require_ingress_peer_route(caddy_ip, backend_ip):
+    # Resolve in the edge's namespace. A second tenant on the same backend
+    # revision can return the same version response from the shared bridge.
+    address = str(IPv4Address(backend_ip))
+    source = str(IPv4Address(caddy_ip))
+    require(address != source)
+    hosts = caddy_command("getent", "ahosts", INGRESS_ALIAS).decode().splitlines()
+    require({line.split()[0] for line in hosts if line.split()} == {address})
+    route = caddy_command("ip", "-4", "route", "get", address).decode().split()
+    sources = [value for key, value in zip(route, route[1:]) if key == "src"]
+    require(route[:1] == [address] and "via" not in route and sources == [source])
+
+
+def print_verified_ingress_peer(host, caddy_ip):
+    require(not STATE.exists() and not STATE.is_symlink())
+    require_peer_only_selection()
+    identities = demo_identities(ingress=True)
+    attachment = ingress_peer_attachment(identities["backend"]["id"], caddy_ip)
+    _, _, edge_address, backend_address = attachment
+    require_ingress_peer_route(edge_address, backend_address)
+    verify_loaded_route()
+    peer_version = json.loads(caddy_command("wget", "-T", "5", "-qO-",
+                                            f"http://{INGRESS_ALIAS}:8080{BACKEND_VERSION}"))
+    require(revision_matches(identities["backend"]["revision"], peer_version["commit"]))
+    verify_incumbent_routes(host, identities)
+    _, health = fetch(host, "/api/health")
+    _, menu = fetch(host, MENU_PATH)
+    _, robots = fetch(host, "/robots.txt")
+    require(json.loads(health)["status"] == "healthy")
+    verify_demo_bake(host, menu.decode(), robots.decode())
+    require(demo_identities(ingress=True) == identities)
+    require(ingress_peer_attachment(identities["backend"]["id"], caddy_ip) == attachment)
+    require_ingress_peer_route(edge_address, backend_address)
+    print(hashlib.sha256(json.dumps([identities, attachment], sort_keys=True).encode()).hexdigest())
 
 
 def slot_definition(pinned):
@@ -586,7 +666,8 @@ def main(args):
     command, *values = args
     {"preflight": preflight, "arm": arm_candidate, "prepare": prepare_candidate, "direct": direct_ready,
      "edge": edge_ready, "remove": remove_candidate, "select": select_slot,
-     "loaded": verify_loaded_route, "incumbent": print_verified_incumbent, "finish": finish_handover}[command](*values)
+     "loaded": verify_loaded_route, "incumbent": print_verified_incumbent, "ingress-peer": print_verified_ingress_peer,
+     "finish": finish_handover}[command](*values)
 
 
 if __name__ == "__main__":
