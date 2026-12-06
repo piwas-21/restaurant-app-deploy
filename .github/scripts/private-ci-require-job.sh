@@ -30,6 +30,7 @@ case "$event" in
   pull_request) allowed_ref='^refs/pull/[1-9][0-9]*/merge$' ;;
   workflow_dispatch) allowed_ref='^refs/heads/develop$' ;;
   push) allowed_ref='^refs/heads/main$' ;;
+  *) refuse 'receipt event is unsupported' ;;
 esac
 [[ ${workflow_ref#"$workflow_prefix"} =~ $allowed_ref ]] || refuse 'workflow ref mismatch (GITHUB_WORKFLOW_REF)'
 [[ ${GITHUB_SHA:-} == "$checkout_sha" ]] || refuse 'checkout mismatch (GITHUB_SHA)'
