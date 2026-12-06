@@ -75,6 +75,30 @@ class DemoAdapterTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(edge, strict_backend, network)
 
+    def test_ingress_alias_requires_single_peer_address_and_reserved_source(self):
+        source = "192.0.2.23"
+        peer = "192.0.2.25"
+        another = "192.0.2.26"
+        hosts = f"{peer} STREAM peer\n{peer} DGRAM peer\n".encode()
+        route = f"{peer} dev eth1 src {source}\n".encode()
+        with patch.object(handover, "caddy_command", side_effect=[hosts, route]) as command:
+            handover.require_ingress_peer_route(source, peer)
+            self.assertEqual(command.call_args_list[0].args, ("getent", "ahosts", handover.INGRESS_ALIAS))
+            self.assertEqual(command.call_args_list[1].args, ("ip", "-4", "route", "get", peer))
+        for invalid_hosts in (b"", f"{another} STREAM peer\n".encode(),
+                              hosts + f"{another} STREAM peer\n".encode(), hosts + b"::1 STREAM peer\n"):
+            with self.subTest(hosts=invalid_hosts), \
+                    patch.object(handover, "caddy_command", return_value=invalid_hosts) as command:
+                with self.assertRaises(ValueError):
+                    handover.require_ingress_peer_route(source, peer)
+                command.assert_called_once()
+        for invalid_route in (f"{peer} dev eth0 src {another}", f"{peer} via {another} dev eth1 src {source}",
+                              f"{another} dev eth1 src {source}", f"{peer} dev eth1"):
+            with self.subTest(route=invalid_route), \
+                    patch.object(handover, "caddy_command", side_effect=[hosts, invalid_route.encode()]):
+                with self.assertRaises(ValueError):
+                    handover.require_ingress_peer_route(source, peer)
+
     def test_asset_readback_budget_is_a_bounded_integer(self):
         direct = "http://127.0.0.1:3000"
         settings = {"assetReadbackSeconds": 40, "directFrontendBaseUrl": direct}

@@ -44,7 +44,9 @@ cd /opt/rumi/deploy
 
 The command takes the deploy, Demo writer and Caddy locks in order. It checks
 the expected selector bytes, pinned running app identities, the joined private
-bridge and the reserved Caddy address. It uses both the mounted and on-disk
+bridge and the reserved Caddy address. From Caddy's network namespace it checks
+that the dedicated alias resolves only to the backend's private peer and that
+the route uses the reserved Caddy source. It uses both the mounted and on-disk
 Caddy bases to validate the candidate, then reloads and verifies what serves.
 A failed readback restores the exact earlier fragment and checks it is serving
 again. The command does not change the Compose selections or restart containers.

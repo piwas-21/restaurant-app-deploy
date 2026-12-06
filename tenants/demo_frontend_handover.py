@@ -278,11 +278,26 @@ def ingress_peer_attachment(backend_id, caddy_ip):
     return edge["Id"], network["Id"], edge_peer["IPAddress"], backend_peer["IPAddress"]
 
 
+def require_ingress_peer_route(caddy_ip, backend_ip):
+    # Resolve in the edge's namespace. A second tenant on the same backend
+    # revision can return the same version response from the shared bridge.
+    address = str(IPv4Address(backend_ip))
+    source = str(IPv4Address(caddy_ip))
+    require(address != source)
+    hosts = caddy_command("getent", "ahosts", INGRESS_ALIAS).decode().splitlines()
+    require({line.split()[0] for line in hosts if line.split()} == {address})
+    route = caddy_command("ip", "-4", "route", "get", address).decode().split()
+    sources = [value for key, value in zip(route, route[1:]) if key == "src"]
+    require(route[:1] == [address] and "via" not in route and sources == [source])
+
+
 def print_verified_ingress_peer(host, caddy_ip):
     require(not STATE.exists() and not STATE.is_symlink())
     require_peer_only_selection()
     identities = demo_identities(ingress=True)
     attachment = ingress_peer_attachment(identities["backend"]["id"], caddy_ip)
+    _, _, edge_address, backend_address = attachment
+    require_ingress_peer_route(edge_address, backend_address)
     verify_loaded_route()
     peer_version = json.loads(caddy_command("wget", "-T", "5", "-qO-",
                                             f"http://{INGRESS_ALIAS}:8080{BACKEND_VERSION}"))
@@ -295,6 +310,7 @@ def print_verified_ingress_peer(host, caddy_ip):
     verify_demo_bake(host, menu.decode(), robots.decode())
     require(demo_identities(ingress=True) == identities)
     require(ingress_peer_attachment(identities["backend"]["id"], caddy_ip) == attachment)
+    require_ingress_peer_route(edge_address, backend_address)
     print(hashlib.sha256(json.dumps([identities, attachment], sort_keys=True).encode()).hexdigest())
 
 
