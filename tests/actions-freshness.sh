@@ -19,27 +19,36 @@ checker = runpy.run_path("check-actions-freshness.py")
 check = checker["check_workflow"]
 trusted_origin = urlunsplit(("https", "api.github.com", "", "", ""))
 now = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+probe_steps = ("Probe the fixture", "Verify teardown")
 
-def run(conclusion="success", age=3, status="completed"):
+def run(conclusion="success", age=3, status="completed", *, run_id=41, attempt=2):
     return {
         "event": "schedule",
         "status": status,
         "conclusion": conclusion,
-        "id": 41,
+        "id": run_id,
+        "run_attempt": attempt,
         "created_at": (now - timedelta(days=age)).isoformat(),
     }
 
-def job(conclusion, steps):
-    return {"name": "expected probe", "conclusion": conclusion, "steps": steps}
+def step(name, conclusion="success", status="completed"):
+    return {"name": name, "status": status, "conclusion": conclusion}
 
-def audit(runs, jobs):
+def job(conclusion="success", steps=None, *, status="completed", run_id=41, attempt=2):
+    return {
+        "name": "expected probe", "status": status, "conclusion": conclusion,
+        "steps": [step(name) for name in probe_steps] if steps is None else steps,
+        "run_id": run_id, "run_attempt": attempt,
+    }
+
+def audit(runs, jobs, *, total_count=None):
     def get(path):
         if path == "/actions/workflows/test.yml/runs?event=schedule&per_page=10":
             return {"workflow_runs": runs}
-        if path == "/actions/runs/41/jobs?filter=latest&per_page=100":
-            return {"jobs": jobs}
+        if path == "/actions/runs/41/attempts/2/jobs?per_page=100":
+            return {"jobs": jobs, "total_count": len(jobs) if total_count is None else total_count}
         raise AssertionError(path)
-    return check(get, "test.yml", "expected probe", now)[0]
+    return check(get, "test.yml", "expected probe", probe_steps, now)[0]
 
 class CheckTrustedApi(unittest.TestCase):
     def test_only_the_exact_https_api_origin_is_allowed(self):
@@ -117,15 +126,15 @@ class CheckTokenInput(unittest.TestCase):
 
 class CheckActionsEvidence(unittest.TestCase):
     def test_recent_run_with_executed_probe_is_fresh(self):
-        self.assertEqual(audit([run()], [job("success", [{"conclusion": "success"}])]), "fresh")
+        self.assertEqual(audit([run()], [job()]), "fresh")
 
     def test_old_scheduled_success_is_stale(self):
         self.assertEqual(audit([run(age=9)], None), "stale")
 
     def test_incomplete_run_does_not_hide_recent_completed_evidence(self):
         self.assertEqual(audit(
-            [run(age=1, status="in_progress"), run()],
-            [job("success", [{"conclusion": "success"}])],
+            [run(age=1, status="in_progress", run_id=42), run()],
+            [job()],
         ), "fresh")
 
     def test_no_completed_run_is_stale(self):
@@ -135,11 +144,40 @@ class CheckActionsEvidence(unittest.TestCase):
         self.assertEqual(audit([run("failure")], [job("failure", [])]), "missed")
 
     def test_job_failure_after_execution_is_failed(self):
-        self.assertEqual(audit([run("failure")], [job("failure", [{"conclusion": "failure"}])]), "failed")
+        self.assertEqual(audit([run("failure")], [job("failure", [step("Setup", "failure")])]), "failed")
 
     def test_skipped_probe_cannot_prove_success(self):
+        steps = [step("Setup"), step(probe_steps[0], "skipped"), step(probe_steps[1])]
         with self.assertRaises(ValueError):
-            audit([run()], [job("skipped", [{"conclusion": "skipped"}])])
+            audit([run()], [job(steps=steps)])
+
+    def test_nonterminal_probe_job_cannot_prove_success(self):
+        with self.assertRaises(ValueError):
+            audit([run()], [job(status="in_progress")])
+
+    def test_nonterminal_or_missing_verification_step_cannot_prove_success(self):
+        for steps in (
+            [step(probe_steps[0], status="in_progress"), step(probe_steps[1])],
+            [step("Setup"), step(probe_steps[0])],
+            [step(probe_steps[0]), step(probe_steps[1]), step(probe_steps[1], "failure")],
+        ):
+            with self.subTest(steps=steps), self.assertRaises(ValueError):
+                audit([run()], [job(steps=steps)])
+
+    def test_job_must_belong_to_the_requested_run_and_attempt(self):
+        for candidate in (job(run_id=39), job(attempt=1)):
+            with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                audit([run()], [candidate])
+
+    def test_ambiguous_or_incomplete_job_evidence_is_an_error(self):
+        for jobs, count in (([job(), job()], 2), ([job()], 2)):
+            with self.subTest(jobs=jobs, count=count), self.assertRaises(ValueError):
+                audit([run()], jobs, total_count=count)
+
+    def test_invalid_attempt_is_an_error_before_fetching_jobs(self):
+        for attempt in (0, -1, True, "2", None):
+            with self.subTest(attempt=attempt), self.assertRaises(ValueError):
+                audit([run(attempt=attempt)], None)
 
     def test_missing_action_evidence_is_an_error(self):
         with self.assertRaises(ValueError):
